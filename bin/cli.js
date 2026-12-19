@@ -373,7 +373,9 @@ function doStats(args = []) {
   }
   if (reset) {
     const ok = resetStats({ env: process.env });
-    process.stdout.write(json ? `${JSON.stringify({ reset: ok })}\n` : (ok ? 'Reset local OpenBridge stats.\n' : 'Failed to reset local OpenBridge stats.\n'));
+    if (json) process.stdout.write(`${JSON.stringify({ reset: ok })}\n`);
+    else if (ok) process.stdout.write('Reset local OpenBridge stats.\n');
+    else process.stderr.write('Failed to reset local OpenBridge stats.\n');
     process.exitCode = ok ? 0 : 1; return;
   }
   const summary = readStats({ since, env: process.env });

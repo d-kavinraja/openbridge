@@ -7660,6 +7660,21 @@ test('stats: aggregation, bucket pruning, concurrent writes, proxy flush, and CL
   assert.ok((await runCli('stats', '--reset')).status === 0 && JSON.parse((await runCli('stats', '--json')).stdout).totals.requests === 0 && JSON.parse(await readFile(join(cacheHome, 'openbridge', 'state.json'), 'utf8')).customKey === 'keep-me');
 });
 
+test('stats --reset writes plain failure to stderr and keeps JSON valid on stdout', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'ob-stats-fail-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  const blocked = join(dir, 'cache-file');
+  await writeFile(blocked, 'not a directory');
+  const run = (...args) => new Promise((res, rej) => { const c = spawn(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), ...args], { env: { ...process.env, XDG_CACHE_HOME: blocked }, timeout: 12000 }); let stdout = '', stderr = ''; c.stdout.on('data', (d) => (stdout += d)); c.stderr.on('data', (d) => (stderr += d)); c.once('error', rej); c.once('close', (status) => res({ status, stdout, stderr })); });
+  const plain = await run('stats', '--reset');
+  assert.equal(plain.status, 1);
+  assert.equal(plain.stdout, '');
+  assert.equal(plain.stderr, 'Failed to reset local OpenBridge stats.\n');
+  const json = await run('stats', '--reset', '--json');
+  assert.equal(json.status, 1);
+  assert.equal(json.stderr, '');
+  assert.deepEqual(JSON.parse(json.stdout), { reset: false });
+});
+
 test('killProcessTree & lifecycle: POSIX/Windows tree kill, closeServe abort, and models timeout', async (t) => {
   const posixSignals = [];
   const posixChild = Object.assign(new EventEmitter(), { pid: 4242, exitCode: null, signalCode: null, kill: (s) => posixSignals.push(['child', s]) });
