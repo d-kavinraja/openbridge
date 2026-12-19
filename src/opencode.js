@@ -328,13 +328,18 @@ function stripJsoncTrailingCommas(text) {
   return out;
 }
 
-export function readJsoncFile(path) {
+export function parseJsoncFile(path) {
   try {
     const text = stripJsoncTrailingCommas(stripJsoncComments(readFileSync(path, 'utf8')));
-    return JSON.parse(text);
-  } catch {
-    return null;
+    return { ok: true, value: JSON.parse(text), error: null };
+  } catch (err) {
+    return { ok: false, value: null, error: err && err.message ? String(err.message) : String(err) };
   }
+}
+
+export function readJsoncFile(path) {
+  const res = parseJsoncFile(path);
+  return res.ok ? res.value : null;
 }
 
 function firstExisting(paths) {
@@ -427,13 +432,21 @@ export function loadOpenCodeConfigs({ homedir, env, platform, cwd } = {}) {
   const paths = findConfigPaths({ homedir, env, platform, cwd });
   const config = {};
   const loaded = [];
+  const configErrors = [];
   for (const p of paths) {
-    const parsed = readJsoncFile(p);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-    mergeOpenCodeConfig(config, parsed);
+    const parsed = parseJsoncFile(p);
+    if (!parsed.ok) {
+      configErrors.push({ path: p, error: parsed.error });
+      continue;
+    }
+    if (!parsed.value || typeof parsed.value !== 'object' || Array.isArray(parsed.value)) {
+      configErrors.push({ path: p, error: 'config must be a JSON object' });
+      continue;
+    }
+    mergeOpenCodeConfig(config, parsed.value);
     loaded.push(p);
   }
-  return { config, paths: loaded };
+  return { config, paths: loaded, configErrors };
 }
 
 /**
@@ -506,6 +519,7 @@ export function findOpenCode({ homedir, env = process.env, platform = process.pl
     firstExisting([firstEnv(env, ['OPENCODE_AUTH_JSON']), ...dirs.data.map((d) => join(d, 'auth.json'))]) || null;
   const loadedConfigs = loadOpenCodeConfigs({ homedir, env, platform, cwd });
   const configPaths = loadedConfigs.paths;
+  const configErrors = loadedConfigs.configErrors || [];
   const configPath = configPaths.length ? configPaths[configPaths.length - 1] : null;
   const modelsPath =
     firstExisting([
@@ -527,10 +541,11 @@ export function findOpenCode({ homedir, env = process.env, platform = process.pl
   const modelsCache = modelsPath ? readJsonFile(modelsPath) : null;
 
   return {
-    found: Boolean(authPath || configPath || Object.keys(dbAuth).length),
+    found: Boolean(authPath || configPath || configErrors.length || Object.keys(dbAuth).length),
     authPath,
     configPath,
     configPaths,
+    configErrors,
     modelsPath,
     auth,
     authSources,
