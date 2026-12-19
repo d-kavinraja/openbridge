@@ -512,6 +512,8 @@ export function mergeDiscoveryAuth(discovery, extraAuth, source = 'service') {
   }
   for (const [pid, value] of Object.entries(extra)) {
     if (!pid || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+    // A service credential without a usable secret must not replace local auth.
+    if (!findSecretDeep(value)) continue;
     auth[pid] = value;
     authSources[pid] = source;
   }

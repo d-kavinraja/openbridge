@@ -8478,3 +8478,22 @@ test('invalid OpenCode JSONC files remain visible to discovery, doctor, list, an
   const launch = runCli('claude');
   assert.ok(launch.stderr.includes(`invalid JSONC: ${invalidGlobal}`));
 });
+
+test('mergeDiscoveryAuth keeps local auth when service credential has no usable secret', () => {
+  const local = {
+    auth: { opencode: { type: 'api', key: 'local-secret-123456' } },
+    authSources: { opencode: 'db' },
+  };
+
+  const overlay = mergeDiscoveryAuth(local, { opencode: { type: 'api' } }, 'service');
+  assert.deepEqual(overlay.auth.opencode, { type: 'api', key: 'local-secret-123456' });
+  assert.equal(overlay.authSources.opencode, 'db');
+
+  const emptyOnly = mergeDiscoveryAuth({}, { opencode: { type: 'oauth' } }, 'service');
+  assert.deepEqual(emptyOnly.auth, {});
+  assert.equal(emptyOnly.found, false);
+
+  const live = mergeDiscoveryAuth(local, { opencode: { type: 'oauth', access: 'live-service-token-999' } }, 'service');
+  assert.equal(live.authSources.opencode, 'service');
+  assert.equal(live.auth.opencode.access, 'live-service-token-999');
+});
