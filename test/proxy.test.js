@@ -7381,3 +7381,30 @@ test('doctor: healthy JSON/text output, secret redaction, --probe, and failure/w
 });
 
 
+test('invalid opencode.json[c]: configErrors preserved, valid JSONC still merges, doctor FAILs', async (t) => {
+  const home = await makeHome(t, { config: { model: 'global/model' } });
+  const cfgDir = join(home, '.config', 'opencode');
+  const badGlobal = join(cfgDir, 'opencode.jsonc');
+  await writeFile(badGlobal, '{ "model": ');
+  const project = await mkdtemp(join(tmpdir(), 'ob-proj-'));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  const badProject = join(project, 'opencode.json');
+  await writeFile(badProject, 'not json');
+  // Valid JSONC (comments + trailing commas) in the project still loads.
+  await writeFile(join(project, 'opencode.jsonc'), '{\n  // comment\n  "small_model": "small/model",\n}\n');
+
+  const discovery = findOpenCode({ homedir: home, env: {}, platform: 'linux', cwd: project });
+  assert.deepEqual(discovery.configErrors.map((e) => e.path), [badGlobal, badProject]);
+  assert.ok(discovery.configErrors.every((e) => typeof e.error === 'string' && e.error.length > 0));
+  assert.ok(discovery.attemptedConfigPaths.includes(badGlobal));
+  assert.equal(discovery.config.model, 'global/model', 'valid global config still merges');
+  assert.equal(discovery.config.small_model, 'small/model', 'valid JSONC comments/trailing commas still parse');
+  assert.ok(!discovery.configPaths.includes(badGlobal));
+
+  const report = await runDoctor({
+    env: { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local', 'share'), XDG_CACHE_HOME: join(home, '.cache'), APPDATA: home, LOCALAPPDATA: home, PATH: '' },
+  });
+  const proxy = report.checks.find((c) => c.id === 'proxy');
+  assert.equal(proxy.status, 'FAIL');
+  assert.ok(proxy.detail.includes(`invalid JSONC: ${badGlobal}`), proxy.detail);
+});

@@ -328,13 +328,17 @@ function stripJsoncTrailingCommas(text) {
   return out;
 }
 
-export function readJsoncFile(path) {
+export function readJsoncFileResult(path) {
   try {
     const text = stripJsoncTrailingCommas(stripJsoncComments(readFileSync(path, 'utf8')));
-    return JSON.parse(text);
-  } catch {
-    return null;
+    return { value: JSON.parse(text), error: null };
+  } catch (err) {
+    return { value: null, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+export function readJsoncFile(path) {
+  return readJsoncFileResult(path).value;
 }
 
 function firstExisting(paths) {
@@ -427,13 +431,19 @@ export function loadOpenCodeConfigs({ homedir, env, platform, cwd } = {}) {
   const paths = findConfigPaths({ homedir, env, platform, cwd });
   const config = {};
   const loaded = [];
+  const configErrors = [];
   for (const p of paths) {
-    const parsed = readJsoncFile(p);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    const { value: parsed, error } = readJsoncFileResult(p);
+    if (error || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      // Keep malformed files visible to doctor/--list instead of silently
+      // dropping them; valid files still merge as before.
+      configErrors.push({ path: p, error: error || 'expected a JSON object' });
+      continue;
+    }
     mergeOpenCodeConfig(config, parsed);
     loaded.push(p);
   }
-  return { config, paths: loaded };
+  return { config, paths: loaded, attemptedPaths: paths, configErrors };
 }
 
 /**
@@ -527,10 +537,12 @@ export function findOpenCode({ homedir, env = process.env, platform = process.pl
   const modelsCache = modelsPath ? readJsonFile(modelsPath) : null;
 
   return {
-    found: Boolean(authPath || configPath || Object.keys(dbAuth).length),
+    found: Boolean(authPath || configPath || loadedConfigs.configErrors.length || Object.keys(dbAuth).length),
     authPath,
     configPath,
     configPaths,
+    attemptedConfigPaths: loadedConfigs.attemptedPaths,
+    configErrors: loadedConfigs.configErrors,
     modelsPath,
     auth,
     authSources,

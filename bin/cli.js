@@ -33,7 +33,6 @@ import {
   normalizeServedModel,
   openbridgeStatePath,
   readFavorites,
-  readJsoncFile,
   readRememberedModel,
   readSessionModel,
   readStats,
@@ -436,7 +435,7 @@ export async function runDoctor({ env = process.env, probe = false } = {}) {
   else add('state', 'State & cache', 'PASS', `${stateFile} (${stateExists ? 'valid JSON' : 'missing; dir ready'}, writable)`);
 
   const bind = await checkLocalBind();
-  const badConfigs = (install.discovery.configPaths || []).filter((p) => readJsoncFile(p) === null);
+  const badConfigs = (install.discovery.configErrors || []).map((e) => e.path);
   const badUrls = urlOverrides.filter((k) => { try { const u = new URL(env[k]); return u.protocol !== 'http:' && u.protocol !== 'https:'; } catch { return true; } });
   if (!bind.ok || badConfigs.length || badUrls.length) {
     const issues = [...(!bind.ok ? [`127.0.0.1 bind failed (${bind.error})`] : []), ...badConfigs.map((p) => `invalid JSONC: ${p}`), ...badUrls.map((k) => `invalid URL: ${k}`)];
@@ -530,7 +529,10 @@ async function doList(flags) {
   lines.push('OpenCode installation:');
   lines.push(`  binary: ${install.binary || '(not on PATH)'}`);
   lines.push(`  auth.json:  ${install.discovery.authPath || '(not found)'}`);
-  lines.push(`  config:     ${(install.discovery.configPaths || []).join(', ') || '(not found)'}`);
+  lines.push(`  config:     ${(install.discovery.configPaths || []).join(', ') || (install.discovery.configErrors?.length ? '(invalid, see below)' : '(not found)')}`);
+  for (const e of install.discovery.configErrors || []) {
+    lines.push(`  config error: invalid JSONC: ${e.path} (${e.error})`);
+  }
   if (liveCatalog.ok) {
     lines.push(`  live service: ${liveCatalog.url}${liveCatalog.version ? ` (v${liveCatalog.version})` : ''}${liveCatalog.cached ? ' [cached]' : ''}`);
   }
@@ -701,6 +703,9 @@ async function main() {
   stepInstall.succeed(
     `OpenCode ${opencodeVersion} · ${install.binary || install.discovery.authPath || install.discovery.configPath || 'config found'}`,
   );
+  for (const e of install.discovery.configErrors || []) {
+    warn(`warning: ignoring invalid JSONC config: ${e.path} (${e.error})`);
+  }
 
   // ---- Live OpenCode service catalog (credentials + models) -------------- 
   const liveCatalog = await hydrateDiscoveryWithLiveCatalog(install, {
