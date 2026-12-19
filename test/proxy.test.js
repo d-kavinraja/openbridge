@@ -40,7 +40,9 @@ import {
   parseOpencodeModelsOutput,
   parseServeToolCalls,
   parseSinceWindow,
+  loadOpenCodeConfigs,
   readFavorites,
+  readJsonFile,
   readJsoncFile,
   readOpenbridgeState,
   readOpencodeServiceInfo,
@@ -5275,6 +5277,32 @@ test('config precedence & JSONC: XDG_CONFIG_HOME overrides ~/.config and trailin
   assert.equal(d.config.model, 'google/gemini-2.5-pro', 'XDG_CONFIG_HOME overrides ~/.config');
   assert.equal(d.config.small_model, 'opencode/small-low', 'lower-precedence keys not overridden still merge');
   assert.equal(d.configPath, jsoncPath, 'configPath points to the highest-precedence config file');
+});
+
+test('discovery: UTF-8 BOM is accepted in auth, models cache, and JSONC config files', async (t) => {
+  const bom = '\uFEFF';
+  const home = await makeHome(t, {
+    auth: `${bom}${JSON.stringify({ opencode: { type: 'api', key: 'oc_sk_bom' } })}`,
+    models: `${bom}${JSON.stringify({ opencode: { id: 'opencode', models: {} } })}`,
+  });
+  assert.equal(readJsonFile(join(home, '.local', 'share', 'opencode', 'auth.json')).opencode.key, 'oc_sk_bom');
+  assert.equal(readJsonFile(join(home, '.cache', 'opencode', 'models.json')).opencode.id, 'opencode');
+
+  const configDir = join(home, '.config', 'opencode');
+  await mkdir(configDir, { recursive: true });
+  const jsoncPath = join(configDir, 'opencode.jsonc');
+  await writeFile(jsoncPath, `${bom}{\n  // comment\n  "model": "google/gemini-2.5-pro",\n}\n`);
+  assert.equal(readJsoncFile(jsoncPath).model, 'google/gemini-2.5-pro');
+  const loaded = loadOpenCodeConfigs({ homedir: home, env: {}, platform: 'linux', cwd: home });
+  assert.equal(loaded.config.model, 'google/gemini-2.5-pro');
+  assert.deepEqual(loaded.errors, []);
+
+  // A BOM does not excuse genuinely malformed JSONC: it is still reported.
+  await writeFile(jsoncPath, `${bom}{ "model": }`);
+  const malformed = loadOpenCodeConfigs({ homedir: home, env: {}, platform: 'linux', cwd: home });
+  assert.equal(malformed.errors.length, 1);
+  assert.equal(malformed.errors[0].path, jsoncPath);
+  assert.equal(readJsonFile(join(home, '.local', 'share', 'opencode', 'auth.json')).opencode.key, 'oc_sk_bom');
 });
 
 test('cli & runner: -r=<id> sets resume mode, missing/empty flag values emit clean usage errors, malformed model URI returns 400', async (t) => {
