@@ -23,7 +23,14 @@ openbridge --list
 A provider environment variable also counts, for example:
 
 ```bash
+# macOS / Linux (sh / bash / zsh)
 OPENROUTER_API_KEY=sk-or-... openbridge --list
+```
+
+```powershell
+# Windows PowerShell
+$env:OPENROUTER_API_KEY = "sk-or-..."
+openbridge --list
 ```
 
 If `opencode` itself is missing, install it with `npm i -g opencode-ai`.
@@ -136,8 +143,14 @@ Install it, or point OpenBridge at the executable:
 
 ```bash
 npm i -g @anthropic-ai/claude-code
-# or
+# or (macOS / Linux)
 CLAUDE_PATH=/absolute/path/to/claude openbridge claude
+```
+
+```powershell
+# Windows PowerShell
+$env:CLAUDE_PATH = "C:\path\to\claude.exe"
+openbridge claude
 ```
 
 On Windows the executable is usually `claude.exe` or a `claude.cmd` shim on
@@ -232,7 +245,15 @@ local service (cached for 5 minutes) and skips `opencode models`. Offline
 fallback runs `opencode models`, which may contact provider endpoints.
 
 - Lower the per-provider `/models` timeout:
-  `OPENBRIDGE_SYNC_TIMEOUT_MS=1000 openbridge claude`.
+  ```bash
+  # macOS / Linux
+  OPENBRIDGE_SYNC_TIMEOUT_MS=1000 openbridge claude
+  ```
+  ```powershell
+  # Windows PowerShell
+  $env:OPENBRIDGE_SYNC_TIMEOUT_MS = "1000"
+  openbridge claude
+  ```
 - Use `--refresh` only when you actually need a fresh catalog; it is slower.
 - A VPN or corporate proxy can add latency to provider requests.
 

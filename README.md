@@ -362,14 +362,23 @@ More detail, including the session state machine and truncation recovery:
 | `OPENBRIDGE_PREFER_FAVORITES=1` | Prefer the first routable favorite when auto-selecting a default model |
 | `OPENBRIDGE_LIVE_CATALOG=0` | Skip the live OpenCode service catalog and use the offline fallback (`opencode models` + provider `/models` + cache) |
 | `OPENBRIDGE_OFFLINE=1` | Skip the live OpenCode service catalog without contacting or spawning the local service; doctor reports offline status |
+| `OPENBRIDGE_REFRESH=1` | Force a fresh catalog read (same as `--refresh`) |
 | `OPENBRIDGE_SYNC_TIMEOUT_MS` | Per-provider `/models` timeout in ms (default 2000) |
 | `OPENBRIDGE_SERVE_PROMPT_MAX_CHARS` | Character budget for the `opencode serve` prompt containing system instructions, tool definitions, and conversation history (default 64000; older turns are dropped first) |
 | `OPENBRIDGE_SERVE_TIMEOUT_MS` | Outer timeout for an `opencode serve` run in ms (default 900000 = 15 minutes; clamped 100–3600000); streaming requests emit SSE keepalives while waiting |
 | `OPENBRIDGE_MAX_BODY_BYTES` | Maximum request body size in bytes (default 33554432 = 32 MB); larger requests get an HTTP 413 |
 | `OPENBRIDGE_TRANSLATION=always-openai` | Force OpenAI translation for Claude-family ids |
-| `OPENCODE_ZEN_API_KEY` / `OPENCODE_API_KEY` | Credential override for the Zen gateway |
+| `OPENBRIDGE_USER_AGENT` | Override the `User-Agent` header sent to upstream endpoints (default `openbridge/<version>`) |
+| `OPENBRIDGE_UPSTREAM_URL` | Override the upstream base URL fallback for providers without a higher-precedence override (does not apply to `opencode-go`, where `OPENCODE_GO_BASE_URL` wins) |
+| `OPENBRIDGE_ZEN_API_KEY` / `OPENCODE_ZEN_API_KEY` / `OPENCODE_API_KEY` | Credential override for the Zen gateway, checked in that order (else `OPENCODE_AUTH_CONTENT` / `auth.json`) |
+| `OPENCODE_GO_API_KEY` | Credential override for `opencode-go`, checked before `OPENCODE_API_KEY` and `OPENCODE_ZEN_API_KEY` |
 | `OPENCODE_GO_BASE_URL` | OpenCode Go gateway override; applies to both discovery and chat routing, and wins over the models cache and `OPENBRIDGE_UPSTREAM_URL` for `opencode-go` |
 | `OPENCODE_AUTH_JSON` | Alternate `auth.json` path |
+| `OPENCODE_AUTH_CONTENT` | Inline JSON `auth.json` blob (used after explicit API key env vars and before reading `auth.json` from disk) |
+| `OPENCODE_HOME` | Alternate OpenCode data root directory (checked after `XDG_DATA_HOME` and before platform defaults) |
+| `OPENCODE_MODELS_PATH` | Alternate `models.json` cache path (checked before default cache locations) |
+| `OPENCODE_STATE_DIR` | Alternate OpenCode state directory containing `service.json` (checked after `OPENCODE_SERVICE_JSON` and before `XDG_STATE_HOME`) |
+| `OPENCODE_SERVICE_JSON` | Explicit path to the running OpenCode service descriptor (`service.json`; highest precedence) |
 | `OPENBRIDGE_NO_UI=1`, `NO_COLOR` | Disable the animated preflight / ANSI colors |
 | `OPENBRIDGE_COLOR_DEPTH` | Force ANSI color depth: `4` (16-color), `8` (256-color), or `24` (TrueColor); aliases `16`, `256`, `truecolor`; ignored when `NO_COLOR` is set |
 | `CLAUDE_PATH` | Explicit path to the `claude` executable |

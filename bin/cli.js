@@ -134,19 +134,27 @@ RESUMING A BRIDGED SESSION
 
 ENVIRONMENT
   OPENBRIDGE_MODEL / OPENBRIDGE_HAIKU_MODEL   model overrides (flags win)
-  OPENBRIDGE_UPSTREAM_URL                     override the upstream base URL
+  OPENBRIDGE_ALIASES                          custom alias map (JSON or comma-separated name=provider/model)
+  OPENBRIDGE_UPSTREAM_URL                     override upstream base URL fallback (not opencode-go)
+  OPENBRIDGE_USER_AGENT                       override upstream User-Agent header (default openbridge/<version>)
   OPENBRIDGE_TRANSLATION=always-openai        force OpenAI translation even for Claude ids
   OPENBRIDGE_SYNC_TIMEOUT_MS=2000             per-provider live /models timeout
+  OPENBRIDGE_SERVE_PROMPT_MAX_CHARS=64000     opencode serve prompt budget in characters
   OPENBRIDGE_SERVE_TIMEOUT_MS=900000          outer timeout for an opencode serve run (default 15 minutes)
   OPENBRIDGE_NO_UI=1                          disable the animated preflight UI
   OPENBRIDGE_COLOR_DEPTH=4|8|24              force ANSI color depth (16/256/truecolor aliases; NO_COLOR wins)
   OPENBRIDGE_MAX_BODY_BYTES                 max request body in bytes (default 33554432 = 32 MB; larger gets HTTP 413)
   OPENBRIDGE_OFFLINE=1                        skip live OpenCode service catalog (offline status; no live-service fetch/spawn)
   OPENBRIDGE_LIVE_CATALOG=0                   skip the live OpenCode service catalog (offline fallback)
+  OPENBRIDGE_REFRESH=1                        force a fresh catalog read (same as --refresh)
   OPENBRIDGE_PREFER_FAVORITES=1               prefer favorite models when auto-selecting a default
-  OPENBRIDGE_ZEN_API_KEY / OPENCODE_ZEN_API_KEY  Zen credential (else read from OpenCode auth.json)
+  OPENBRIDGE_ZEN_API_KEY / OPENCODE_ZEN_API_KEY / OPENCODE_API_KEY  Zen credential (else OPENCODE_AUTH_CONTENT / auth.json)
+  OPENCODE_GO_API_KEY                         opencode-go credential (wins over OPENCODE_API_KEY / OPENCODE_ZEN_API_KEY)
+  OPENCODE_GO_BASE_URL                        opencode-go base URL override (wins over cache and OPENBRIDGE_UPSTREAM_URL)
   OPENCODE_AUTH_JSON / OPENCODE_AUTH_CONTENT  alternate auth.json path / inline auth blob
+  OPENCODE_HOME                               alternate OpenCode data root (after XDG_DATA_HOME)
   OPENCODE_MODELS_PATH                        alternate models cache path
+  OPENCODE_STATE_DIR / OPENCODE_SERVICE_JSON  alternate state dir / explicit service.json path
   CLAUDE_PATH                                 explicit claude executable path
 
 Everything stays local: the proxy binds to 127.0.0.1 on an OS-assigned port,
