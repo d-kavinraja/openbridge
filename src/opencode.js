@@ -1745,7 +1745,7 @@ export async function fetchOpencodeServiceCatalog({
       serviceApiFetch(serviceInfo.url, serviceInfo.password, '/api/provider', { fetchImpl, timeoutMs }),
       serviceApiFetch(serviceInfo.url, serviceInfo.password, '/api/credential', { fetchImpl, timeoutMs }),
     ]);
-    if (!modelsRes.ok || !modelsRes.json) {
+    if (!modelsRes.ok || !modelsRes.json || typeof modelsRes.json !== 'object') {
       return { ok: false, reason: 'model-api-failed', status: modelsRes.status, models: [], providers: [], providerById: {}, credentials: {} };
     }
     const catalog = normalizeServiceCatalog({
@@ -1753,6 +1753,9 @@ export async function fetchOpencodeServiceCatalog({
       providersJson: providersRes.ok ? providersRes.json : null,
       credentialsJson: credentialsRes.ok ? credentialsRes.json : null,
     });
+    if (!catalog.models.length || !catalog.providers.length) {
+      return { ok: false, reason: 'empty-catalog', status: modelsRes.status, models: [], providers: [], providerById: {}, credentials: {} };
+    }
     const value = {
       ok: true,
       url: serviceInfo.url,

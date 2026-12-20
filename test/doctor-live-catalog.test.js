@@ -195,3 +195,96 @@ test('doctor honors OPENBRIDGE_LIVE_CATALOG=0 and OPENBRIDGE_OFFLINE=1 without c
   assert.match(offline.detail, /1 connected \(opencode\)/);
   assert.equal(requests.length, before, 'offline mode must not query the live service');
 });
+
+test('fetchOpencodeServiceCatalog rejects empty and malformed catalogs without caching them', async (t) => {
+  resetOpencodeCaches();
+  t.after(() => resetOpencodeCaches());
+  let modelCalls = 0;
+  let modelPayload = { data: [] };
+  const server = await startServer((req, res) => {
+    if (req.url === '/api/info') return sendJson(res, { version: '2.6.3', pid: 4321 });
+    if (req.url === '/api/model') {
+      modelCalls += 1;
+      return sendJson(res, modelPayload);
+    }
+    if (req.url === '/api/provider') return sendJson(res, { data: [] });
+    if (req.url === '/api/credential') return sendJson(res, { data: [] });
+    res.writeHead(404);
+    res.end('not found');
+  });
+  t.after(() => server.close());
+  const { home, env } = await makeDoctorEnv(t, portOf(server));
+
+  for (const [payload, expectedReason] of [
+    [{ data: [] }, 'empty-catalog'],
+    [{}, 'empty-catalog'],
+    [{ data: [{ id: 'disabled-only', providerID: 'opencode', type: 'chat', enabled: false }] }, 'empty-catalog'],
+    ['malformed', 'model-api-failed'],
+  ]) {
+    modelPayload = payload;
+    const before = modelCalls;
+    const res = await fetchOpencodeServiceCatalog({ homedir: home, env, allowSpawn: false });
+    assert.equal(res.ok, false, JSON.stringify({ payload, res }));
+    assert.equal(res.reason, expectedReason);
+    assert.deepEqual(res.models, []);
+    assert.deepEqual(res.providers, []);
+    assert.equal(modelCalls, before + 1);
+  }
+
+  modelPayload = {
+    data: [{
+      id: 'big-pickle',
+      modelID: 'big-pickle',
+      providerID: 'opencode',
+      type: 'chat',
+      name: 'Big Pickle',
+      package: '@opencode/ai/providers/openai-compatible',
+      settings: { baseURL: 'https://opencode.ai/inference/openai/v1' },
+      enabled: true,
+      status: 'active',
+    }],
+  };
+  const recovered = await fetchOpencodeServiceCatalog({ homedir: home, env, allowSpawn: false });
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(recovered.cached, undefined);
+  assert.equal(recovered.models.length, 1);
+
+  const cached = await fetchOpencodeServiceCatalog({
+    homedir: home,
+    env,
+    allowSpawn: false,
+    fetchImpl: async () => { throw new Error('healthy catalog should be cached'); },
+  });
+  assert.equal(cached.ok, true);
+  assert.equal(cached.cached, true);
+  assert.equal(cached.models.length, 1);
+});
+
+test('doctor falls back without poisoning the cache when /api/model returns an empty catalog', async (t) => {
+  resetOpencodeCaches();
+  t.after(() => resetOpencodeCaches());
+  let modelCalls = 0;
+  const server = await startServer((req, res) => {
+    if (req.url === '/api/info') return sendJson(res, { version: '2.6.3', pid: 4321 });
+    if (req.url === '/api/model') {
+      modelCalls += 1;
+      return sendJson(res, { data: [] });
+    }
+    if (req.url === '/api/provider') return sendJson(res, { data: [] });
+    if (req.url === '/api/credential') return sendJson(res, { data: [] });
+    res.writeHead(404);
+    res.end('not found');
+  });
+  t.after(() => server.close());
+  const { home, env } = await makeDoctorEnv(t, portOf(server));
+
+  const providers = providersCheck(await runDoctor({ env }));
+  assert.match(providers.detail, /; live catalog unavailable \(empty-catalog\)$/);
+  assert.match(providers.detail, /1 connected \(opencode\)/);
+  assert.equal(modelCalls, 1);
+
+  const retry = await fetchOpencodeServiceCatalog({ homedir: home, env, allowSpawn: false });
+  assert.equal(retry.ok, false);
+  assert.equal(retry.reason, 'empty-catalog');
+  assert.equal(modelCalls, 2);
+});
