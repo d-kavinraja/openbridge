@@ -7529,6 +7529,39 @@ test('serveChat: session creation failure surfaces SESSION_CREATE_FAILED without
   assert.ok(!calls.some((call) => call.startsWith('DELETE')), 'no session id to clean up');
 });
 
+test('serveChat: model-pin failure surfaces MODEL_PIN_FAILED before prompting and still cleans up the session', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    calls.push(`${method} ${u.pathname}`);
+    if (u.pathname === '/api/session' && method === 'POST') return jsonReply({ data: { id: 'ses_pin' } });
+    if (u.pathname.endsWith('/model')) return jsonReply({ error: { message: 'model not routable' } }, 400);
+    if (method === 'DELETE') return jsonReply({});
+    return new Response('not found', { status: 404 });
+  };
+  await assert.rejects(
+    serveChat({
+      server: { url: 'http://serve.test', password: 'pw' },
+      modelId: 'm',
+      providerID: 'opencode',
+      body: SESSION_BODY,
+      fetchImpl,
+      pollMs: 1,
+      timeoutMs: 1000,
+    }),
+    (err) => {
+      assert.equal(err.code, 'MODEL_PIN_FAILED');
+      assert.match(err.message, /could not pin/);
+      assert.match(err.message, /HTTP 400/);
+      assert.ok(err.hint === undefined || /model not routable/.test(err.hint));
+      return true;
+    },
+  );
+  assert.ok(!calls.some((call) => call.endsWith('/prompt')), 'does not prompt when the model pin failed');
+  assert.ok(calls.includes('DELETE /api/session/ses_pin'), 'session cleanup still runs after pin failure');
+});
+
 test('serveChat: reconciles orphaned sessions after ambiguous create failures and skips pre-connect errors', async () => {
   const runCase = async ({ post, list, signal }) => {
     const calls = [];

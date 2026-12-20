@@ -3780,7 +3780,12 @@ export async function serveChat({
     checkCancelled();
     // Model.Ref is { id, providerID }.
     const pinned = await call('POST', `/api/session/${sessionId}/model`, { model: { id: modelId, providerID } });
-    if (!pinned.ok) log(`[openbridge] opencode serve could not pin ${providerID}/${modelId} (HTTP ${pinned.status})`);
+    if (!pinned.ok) {
+      throw new OpenBridgeError(`opencode serve could not pin ${providerID}/${modelId} (HTTP ${pinned.status})`, {
+        code: 'MODEL_PIN_FAILED',
+        hint: pinned.text ? String(pinned.text).slice(0, 200) : undefined,
+      });
+    }
 
     checkCancelled();
     const text = anthropicPromptText(body);
