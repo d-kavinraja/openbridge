@@ -2897,7 +2897,7 @@ async function recoverTruncatedBuffered({ res, body, route, opts, log, requested
   writeSseError(writeEvent, 'Upstream stream ended before completion and the local opencode retry failed.');
   if (typeof writeEvent.drain === 'function') await writeEvent.drain();
   await endResponse(res);
-  return { ok: true };
+  return { ok: false };
 }
 
 /**
@@ -2980,7 +2980,7 @@ async function recoverTruncatedStream({ res, body, route, opts, log, writeEvent,
   writeEvent('message_stop', { type: 'message_stop' });
   if (typeof writeEvent.drain === 'function') await writeEvent.drain();
   await endResponse(res);
-  return { ok: true };
+  return { ok: false };
 }
 
 /**

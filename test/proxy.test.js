@@ -4754,6 +4754,68 @@ test('truncated foreground stream recovers through opencode serve before surfaci
   assert.equal(secondEvents.at(-1).event, 'message_stop');
 });
 
+test('recovery failure returns an error outcome, records an error stat, and never persists a session pin', async (t) => {
+  const realFetch = globalThis.fetch;
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-issue88-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const env = { XDG_CACHE_HOME: cacheHome };
+  const remembered = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.host !== 'serve.test') return realFetch(url, init);
+    const method = init.method || 'GET';
+    if (u.pathname === '/api/session' && method === 'POST') {
+      return new Response(JSON.stringify({ data: { id: 'ses_recover_fail' } }), { headers: { 'content-type': 'application/json' } });
+    }
+    if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) {
+      return new Response(JSON.stringify({ data: {} }), { headers: { 'content-type': 'application/json' } });
+    }
+    if (u.pathname.endsWith('/message') && method === 'GET') {
+      return new Response(JSON.stringify({ data: [] }), { headers: { 'content-type': 'application/json' } });
+    }
+    if (method === 'DELETE') return new Response(JSON.stringify({}), { headers: { 'content-type': 'application/json' } });
+    return new Response(JSON.stringify({}), { status: 404, headers: { 'content-type': 'application/json' } });
+  };
+  const lane = await startServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(sse({ choices: [{ index: 0, delta: { content: 'partial answer', finish_reason: null } }] }));
+      res.end(); // truncated: no finish_reason, no [DONE]
+    });
+  });
+  t.after(() => lane.close());
+  const proxy = await startProxy({
+    providers: new Map([['zenmock', { baseUrl: `http://127.0.0.1:${portOf(lane)}`, token: 'oc_sk_expired', compat: 'openai' }]]),
+    defaultRoute: { provider: 'zenmock', modelId: 'muse-ember-1.1-free' },
+    models: [{ id: 'zenmock/muse-ember-1.1-free', provider: 'zenmock', modelId: 'muse-ember-1.1-free', free: true }],
+    ensureServe: async () => { throw new Error('serve down'); },
+    fetchImpl,
+    rememberSessionModel: (payload) => { remembered.push(payload); return true; },
+    stateEnv: env,
+  });
+  t.after(() => proxy.close());
+
+  const sid = 'session-recover-fail';
+  const reply = await request(proxy.port, {
+    body: fullAnthropicBody({
+      stream: true,
+      model: 'claude-code/zenmock/muse-ember-1.1-free',
+      metadata: { user_id: sid },
+    }),
+  });
+  const events = parseSseEvents(reply.raw);
+  assert.ok(events.some((e) => e.event === 'error'), 'truncation failure is surfaced as an SSE error');
+  assert.equal(remembered.length, 0, 'no session pin is persisted or healed after a failed recovery');
+
+  await new Promise((r) => setTimeout(r, 300));
+  const stats = readStats({ env });
+  assert.equal(stats.totals.requests, 1);
+  assert.equal(stats.totals.ok, 0);
+  assert.equal(stats.totals.errors, 1);
+});
+
 test('truncated foreground stream recovery forwards serve-lane tool calls as tool_use', async (t) => {
   const realFetch = globalThis.fetch;
   const fetchImpl = async (url, init = {}) => {
