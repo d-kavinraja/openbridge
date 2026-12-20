@@ -6,8 +6,9 @@
 
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import {
+  chmod as chmodAsync,
   mkdir as mkdirAsync,
   open as openAsync,
   readFile as readFileAsync,
@@ -3990,6 +3991,22 @@ export function openbridgeStatePath({ env = process.env, homedir = resolveHomedi
   return join(base, 'openbridge', 'state.json');
 }
 
+/**
+ * Create the state directory owner-only. mkdir's mode only applies to new
+ * directories, so chmod too: directories from earlier versions keep their
+ * group/other-accessible mode otherwise. POSIX-only; Windows ignores modes and
+ * uses the profile ACL. A chmod failure must not break a session.
+ */
+function ensureStateDirSync(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') { try { chmodSync(dir, 0o700); } catch { /* keep existing mode */ } }
+}
+
+async function ensureStateDirAsync(dir) {
+  await mkdirAsync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') { try { await chmodAsync(dir, 0o700); } catch { /* keep existing mode */ } }
+}
+
 const stateCache = new Map();
 const cacheHit = (f, st) => { const c = stateCache.get(f); return c && Date.now() - c.at < 5000 && c.mtimeMs === st.mtimeMs && c.ctimeMs === st.ctimeMs && c.size === st.size ? c.data : null; };
 const cacheSet = (f, st, data) => st && data ? stateCache.set(f, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, data, at: Date.now() }) : stateCache.delete(f);
@@ -4032,7 +4049,7 @@ function readLockPid(lockFile) {
 function withStateLock(file, fn) {
   const lockFile = `${file}.lock`;
   try {
-    mkdirSync(dirname(file), { recursive: true });
+    ensureStateDirSync(dirname(file));
   } catch {
     return false;
   }
@@ -4115,7 +4132,7 @@ async function readOpenbridgeStateForWrite(file) {
 async function writeOpenbridgeStateForWrite(state, file) {
   const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {
-    await writeFileAsync(tmp, JSON.stringify(state, null, 2) + String.fromCharCode(10));
+    await writeFileAsync(tmp, JSON.stringify(state, null, 2) + String.fromCharCode(10), { mode: 0o600 });
     for (let attempt = 0; attempt < 25; attempt += 1) {
       try {
         await renameAsync(tmp, file);
@@ -4137,7 +4154,7 @@ async function writeOpenbridgeStateForWrite(state, file) {
 
 async function withStateLockAsync(file, fn) {
   const lockFile = `${file}.lock`;
-  try { await mkdirAsync(dirname(file), { recursive: true }); } catch { return false; }
+  try { await ensureStateDirAsync(dirname(file)); } catch { return false; }
   const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS;
   let token = null;
   while (Date.now() < deadline) {
@@ -4194,8 +4211,10 @@ export function writeOpenbridgeState(state, { homedir, env = process.env, platfo
   const file = openbridgeStatePath({ homedir, env, platform });
   const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(tmp, JSON.stringify(state, null, 2) + String.fromCharCode(10));
+    // Owner-only: state holds session ids and model picks. POSIX modes are
+    // ignored on Windows, where the ACL inherited from the profile applies.
+    ensureStateDirSync(dirname(file));
+    writeFileSync(tmp, JSON.stringify(state, null, 2) + String.fromCharCode(10), { mode: 0o600 });
     for (let attempt = 0; attempt < 25; attempt++) {
       try {
         renameSync(tmp, file);
