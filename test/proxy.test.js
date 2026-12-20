@@ -1728,6 +1728,72 @@ test('resolveUpstream: provider env-key fallback, model from config prefix, cust
   assert.equal(customUp.token, 'gw-key-123456789');
 });
 
+test('resolveUpstream: live catalog provider keeps opencode.json custom apiKey ahead of auth/env', async () => {
+  const live = makeLiveCatalog([
+    { id: 'my-gateway', baseUrl: 'https://gw.example.com/v1', models: ['gpt-main'] },
+  ]);
+
+  // A custom provider configured in opencode.json that also appears in the
+  // live catalog must keep its configured apiKey; the live branch previously
+  // resolved credentials only from auth.json/env and dropped the custom key.
+  const customKeyUp = await resolveUpstream({
+    discovery: {
+      found: true,
+      auth: {},
+      config: {
+        provider: {
+          'my-gateway': {
+            type: 'custom',
+            name: 'My Gateway',
+            options: { baseURL: 'https://gw.example.com/v1', apiKey: 'gw-key-custom-123456789' },
+            models: { 'gpt-main': { id: 'gpt-main', tool_call: true } },
+          },
+        },
+      },
+      liveCatalog: live,
+      modelsCache: {},
+    },
+    providerOverride: 'my-gateway',
+    env: {},
+  });
+  assert.equal(customKeyUp.baseUrl, 'https://gw.example.com/v1');
+  assert.equal(customKeyUp.model, 'gpt-main');
+  assert.equal(customKeyUp.token, 'gw-key-custom-123456789');
+  assert.equal(customKeyUp.tokenSource, 'opencode.json provider.my-gateway');
+
+  // Without a configured custom key, an auth.json credential still resolves.
+  const authUp = await resolveUpstream({
+    discovery: {
+      found: true,
+      auth: { 'my-gateway': { type: 'api', key: 'gw-auth-json-123456789' } },
+      config: {},
+      liveCatalog: live,
+      modelsCache: {},
+    },
+    providerOverride: 'my-gateway',
+    env: {},
+  });
+  assert.equal(authUp.model, 'gpt-main');
+  assert.equal(authUp.token, 'gw-auth-json-123456789');
+  assert.equal(authUp.tokenSource, 'auth.json');
+
+  // A non-custom live provider keeps its env credential resolution unchanged.
+  const envUp = await resolveUpstream({
+    discovery: {
+      found: true,
+      auth: {},
+      config: {},
+      liveCatalog: live,
+      modelsCache: {},
+    },
+    providerOverride: 'my-gateway',
+    env: { MY_GATEWAY_API_KEY: 'gw-env-key-123456789' },
+  });
+  assert.equal(envUp.model, 'gpt-main');
+  assert.equal(envUp.token, 'gw-env-key-123456789');
+  assert.equal(envUp.tokenSource, 'env');
+});
+
 test('resolveUpstream: anthropic provider gets native passthrough with x-api-key', async () => {
   const up = await resolveUpstream({
     discovery: {

@@ -930,8 +930,12 @@ async function resolveProviderUpstream({ pid, discovery, auth, config, configMod
     baseUrl = (envBase || liveProvider.baseUrl || (pid === 'opencode' || pid === 'opencode-go' ? ZEN_BASE_URL : null));
     compat = protocol === 'anthropic-messages' ? 'anthropic' : 'openai';
     const credential = resolveProviderCredential({ pid, auth, env, cacheEntry: null });
-    token = credential ? credential.token : null;
-    tokenSource = credential ? credential.source : 'live-catalog';
+    token = custom?.apiKey || credential?.token || null;
+    tokenSource = custom?.apiKey
+      ? `opencode.json provider.${pid}`
+      : credential
+        ? credential.source
+        : 'live-catalog';
   } else if (custom) {
     baseUrl = custom.baseUrl;
     compat = 'openai';
