@@ -4308,6 +4308,25 @@ test('direct third-party providers keep real credentials and honor their wire pr
   assert.equal(seen.at(-1).auth, undefined, 'x-api-key protocol does not send bearer auth');
 });
 
+test('buffered non-stream SSE without a terminal frame is a failure, not a success', async (t) => {
+  const truncated = 'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"}}]}\n\n';
+  const fetchImpl = async () => new Response(truncated, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  const proxy = await startProxy({
+    providers: new Map([
+      ['acme', { baseUrl: 'http://127.0.0.1:9', token: 'acme-real-key', compat: 'openai', protocol: 'openai-chat' }],
+    ]),
+    defaultRoute: { provider: 'acme', modelId: 'chat-model' },
+    models: [{ id: 'acme/chat-model', provider: 'acme', modelId: 'chat-model', name: 'Chat' }],
+    fetchImpl,
+  });
+  t.after(() => proxy.close());
+
+  const res = await request(proxy.port, {
+    body: { model: 'claude-code/acme/chat-model', stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(res.status, 502, `truncated SSE must not be reported as success: ${res.raw}`);
+});
+
 test('isFreeOpencodeModel: free flags, prices and suffixes', () => {
   for (const id of ['big-pickle', 'deepseek-v4.1-flash-free', 'flint-v1.1-free', 'nemotron-3.5-lightning-free']) {
     assert.equal(isFreeOpencodeModel(id), true, id);

@@ -2940,6 +2940,11 @@ async function attemptRoute({
   const ctype = (up.headers && typeof up.headers.get === 'function' ? up.headers.get('content-type') : '') || '';
   let json = null;
   if (ctype.includes('text/event-stream')) {
+    // A buffered SSE answer without a terminal frame is truncated, never a complete end_turn.
+    if (!sseSawTerminal(text)) {
+      log('[openbridge] upstream stream ended before completion while buffering non-stream response');
+      return { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: upstream stream ended before completion' };
+    }
     try { json = collectSseToOpenai(text); } catch { log('[openbridge] upstream stream error while buffering non-stream response'); }
   } else {
     json = safeParseJson(text);
