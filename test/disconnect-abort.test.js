@@ -7,6 +7,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { readStats } from '../src/opencode.js';
 import { EventEmitter } from 'node:events';
 
 import { startProxy, waitForDrain, bridgeOpenaiStreamToAnthropic } from '../src/proxy.js';
@@ -98,7 +102,10 @@ const nativeSse =
 test('native /v1/messages: downstream disconnect aborts the upstream fetch', async (t) => {
   let captured = null;
   const started = deferred();
+  const cache = await mkdtemp(join(tmpdir(), 'ob-abort-stats-'));
+  const stateEnv = { XDG_CACHE_HOME: cache };
   const proxy = await startProxy({
+    stateEnv,
     providers: new Map([
       ['p1', { baseUrl: 'http://native.test', token: 'tok', compat: 'anthropic', nativeAnthropic: true }],
     ]),
@@ -116,7 +123,14 @@ test('native /v1/messages: downstream disconnect aborts the upstream fetch', asy
       });
     },
   });
-  t.after(() => proxy.close());
+  t.after(async () => {
+    try {
+      await proxy.close();
+      assert.equal(readStats({ env: stateEnv }).totals.attempts, 0);
+    } finally {
+      await rm(cache, { recursive: true, force: true });
+    }
+  });
 
   await disconnectAfter(proxy.port, messageBody('claude-code/p1/claude-sonnet-4-5', { stream: true }), started.promise);
 

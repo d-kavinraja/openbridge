@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,4 +29,19 @@ test('stats --reset sends plain failure to stderr and keeps JSON on stdout', () 
   } finally {
     rmSync(cache, { recursive: true, force: true });
   }
+});
+
+test('stats labels version 1 request counters as upstream attempts', (t) => {
+  const cache = mkdtempSync(join(tmpdir(), 'openbridge-stats-cli-'));
+  t.after(() => rmSync(cache, { recursive: true, force: true }));
+  mkdirSync(join(cache, 'openbridge'));
+  const bucket = { requests: 2, ok: 1, errors: 1, failovers: 1 };
+  const stats = { version: 1, buckets: { '2026-01-01': bucket } };
+  writeFileSync(join(cache, 'openbridge', 'state.json'), JSON.stringify({ stats }));
+  const result = spawnSync(process.execPath, [CLI, 'stats'], {
+    env: { ...process.env, XDG_CACHE_HOME: cache }, encoding: 'utf8', timeout: 15000,
+  });
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /^Attempts: 2 \(1 ok, 1 err\)/m);
+  assert.doesNotMatch(result.stdout, /^Requests:/m);
 });

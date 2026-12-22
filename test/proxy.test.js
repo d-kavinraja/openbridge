@@ -5104,7 +5104,7 @@ test('recovery failure returns an error outcome, records an error stat, and neve
 
   await new Promise((r) => setTimeout(r, 300));
   const stats = readStats({ env });
-  assert.equal(stats.totals.requests, 1);
+  assert.equal(stats.totals.attempts, 1);
   assert.equal(stats.totals.ok, 0);
   assert.equal(stats.totals.errors, 1);
 });
@@ -9302,17 +9302,28 @@ test('stats: aggregation, bucket pruning, concurrent writes, proxy flush, and CL
   await Promise.all(Array.from({ length: 6 }, (_, i) => recordStatsAsync({ provider: 'p1', modelId: 'm1', ok: true, latencyMs: (i + 1) * 10, free: true, inputTokens: 100, outputTokens: 20, cacheReadTokens: 25, cacheWriteTokens: 5, ts: now }, { env: sEnv })));
   recordStats({ provider: 'p2', modelId: 'm2', ok: false, status: 401, authFailure: true, latencyMs: 5, ts: now - 3 * 86400e3 }, { env: sEnv });
   const all = readStats({ now, env: sEnv }), d1 = readStats({ since: '24h', now, env: sEnv });
-  assert.ok(all.totals.requests === 7 && all.totals.ok === 6 && all.totals.errors === 1 && all.totals.free === 6 && all.totals.paid === 1 && all.tokens.input === 600 && all.cache.read === 150 && all.cache.hitRate === 0.2 && all.latency.minMs === 5 && all.latency.maxMs === 60 && d1.totals.requests === 6);
+  assert.ok(all.totals.attempts === 7 && all.totals.ok === 6 && all.totals.errors === 1 && all.totals.free === 6 && all.totals.paid === 1 && all.tokens.input === 600 && all.cache.read === 150 && all.cache.hitRate === 0.2 && all.latency.minMs === 5 && all.latency.maxMs === 60 && d1.totals.attempts === 6);
   const bad = await startServer((req, res) => { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"error":{"message":"bad"}}'); });
   const good = await startServer((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":12,"completion_tokens":4}}'); });
   const proxy = await startProxy({ providers: new Map([['badp', { baseUrl: `http://127.0.0.1:${portOf(bad)}`, token: 'x', compat: 'openai' }], ['goodp', { baseUrl: `http://127.0.0.1:${portOf(good)}`, token: 'y', compat: 'openai' }]]), defaultRoute: { provider: 'badp', modelId: 'm-bad' }, haikuRoute: { provider: 'goodp', modelId: 'm-good' }, models: [{ id: 'badp/m-bad', provider: 'badp', modelId: 'm-bad' }, { id: 'goodp/m-good', provider: 'goodp', modelId: 'm-good' }], stateEnv: sEnv });
   t.after(() => { bad.close(); good.close(); });
+  assert.equal((await request(proxy.port, { body: fullAnthropicBody({ max_tokens: 0 }) })).status, 400);
+  assert.equal((await request(proxy.port, { path: '/v1/messages/count_tokens', body: fullAnthropicBody() })).status, 200);
   assert.equal((await request(proxy.port, { body: { model: 'sonnet', stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] } })).status, 200);
   await proxy.close();
   const runCli = (...args) => new Promise((res, rej) => { const c = spawn(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), ...args], { env: { ...process.env, ...sEnv }, timeout: 12000 }); let stdout = '', stderr = ''; c.stdout.on('data', (d) => (stdout += d)); c.stderr.on('data', (d) => (stderr += d)); c.once('error', rej); c.once('close', (status) => res({ status, stdout, stderr })); });
   const parsed = JSON.parse((await runCli('stats', '--json')).stdout);
-  assert.ok(parsed.failover.attempts === 1 && parsed.failover.authFailures === 2 && parsed.tokens.input === 612 && /goodp\/m-good/.test((await runCli('stats')).stdout));
-  assert.ok((await runCli('stats', '--reset')).status === 0 && JSON.parse((await runCli('stats', '--json')).stdout).totals.requests === 0 && JSON.parse(await readFile(join(cacheHome, 'openbridge', 'state.json'), 'utf8')).customKey === 'keep-me');
+  // Seven seeded attempts plus one 401 and its successful fallback. Neither local call counts.
+  assert.equal(parsed.totals.attempts, 9);
+  assert.equal(parsed.models.find((m) => m.provider === 'badp').attempts, 1);
+  assert.equal(parsed.models.find((m) => m.provider === 'goodp').attempts, 1);
+  assert.equal(parsed.failover.attempts, 1);
+  assert.equal(parsed.failover.authFailures, 2);
+  assert.equal(parsed.tokens.input, 612);
+  const plain = (await runCli('stats')).stdout;
+  assert.match(plain, /Attempts: 9 \(7 ok, 2 err\)/);
+  assert.match(plain, /goodp\/m-good: attempts=1 ok=1 err=0/);
+  assert.ok((await runCli('stats', '--reset')).status === 0 && JSON.parse((await runCli('stats', '--json')).stdout).totals.attempts === 0 && JSON.parse(await readFile(join(cacheHome, 'openbridge', 'state.json'), 'utf8')).customKey === 'keep-me');
 });
 
 test('stats: parseSinceWindow rejects invalid calendar dates and oversized windows', () => {

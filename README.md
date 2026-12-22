@@ -238,7 +238,17 @@ session pins and other top-level state keys are never erased.
 
 ### Local stats
 
-Run `openbridge stats [--json] [--reset] [--since <24h|7d|YYYY-MM-DD|all>]` to inspect local per-provider/model request counts, real vs estimated tokens, cache-hit tokens, latency (`avg`, `p50`, `p95`, `min`, `max`), and failover/auth-failure counts. No prompts or responses are recorded; daily buckets (retained for 30 days) are flushed atomically to `state.json`. `--reset` clears the stored stats buckets immediately while preserving sessions and favorites.
+Run `openbridge stats [--json] [--reset] [--since <24h|7d|YYYY-MM-DD|all>]` to inspect local per-provider/model attempt counts, real vs estimated tokens, cache-hit tokens, latency (`avg`, `p50`, `p95`, `min`, `max`), and failover/auth-failure counts. No prompts or responses are recorded; daily buckets (retained for 30 days) are flushed atomically to `state.json`. `--reset` clears the stored stats buckets immediately while preserving sessions and favorites.
+
+Stats count completed upstream routing **attempts**, not client requests. A 401
+followed by a successful fallback counts as two attempts (one error, one
+success) and one failover. Local validation errors and `count_tokens` calls
+do not count. A client disconnect does not count the interrupted attempt;
+earlier completed attempts still count.
+
+In `--json`, use `totals.attempts` and `models[].attempts` in place of
+`totals.requests` and `models[].requests`. Existing daily buckets need no
+migration. `failover.attempts` is the subset made after the initial attempt.
 
 ### Custom model aliases
 
