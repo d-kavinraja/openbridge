@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { access, chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { homedir as osHomedir, tmpdir } from 'node:os';
@@ -150,6 +151,8 @@ import {
 import { handleEntrypointError, parseCli, resolveLaunchModels, runDoctor } from '../bin/cli.js';
 
 const PROJECT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const PACKAGE_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+const PACKAGE_VERSION_RE = PACKAGE_VERSION.replaceAll('.', '\\.');
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -1537,7 +1540,7 @@ test('cli: --version, --help, unknown flag, and no-command behaviors', () => {
 
   const v = run(['--version']);
   assert.equal(v.status, 0);
-  assert.match(v.stdout, /^openbridge 0.2.3/);
+  assert.match(v.stdout, new RegExp(`^openbridge ${PACKAGE_VERSION_RE}`));
 
   const h = run(['--help']);
   assert.equal(h.status, 0);
@@ -1557,7 +1560,7 @@ test('cli: --version, --help, unknown flag, and no-command behaviors', () => {
   assert.match(helpAlias.stdout, /USAGE/);
   const versionAlias = run(['version']);
   assert.equal(versionAlias.status, 0);
-  assert.match(versionAlias.stdout, /^openbridge 0.2.3/);
+  assert.match(versionAlias.stdout, new RegExp(`^openbridge ${PACKAGE_VERSION_RE}`));
 
   const versionHelp = run(['version', '-h']);
   assert.equal(versionHelp.status, 0);
@@ -2472,7 +2475,7 @@ test('cli entrypoint: main() runs when bin/cli.js is invoked through a symlink (
   // realpath fix the entrypoint guard mismatched and main() never ran.
   const run = spawnSync(process.execPath, [join(link, 'bin', 'cli.js'), '--version'], { encoding: 'utf8' });
   assert.equal(run.status, 0);
-  assert.match(run.stdout, /^openbridge 0.2.3/);
+  assert.match(run.stdout, new RegExp(`^openbridge ${PACKAGE_VERSION_RE}`));
 });
 
 
@@ -2712,7 +2715,7 @@ test('splitModelRef: provider prefixes and served discovery ids', () => {
 
 test('ui: lowercase openbridge wordmark, royal-blue arch, immediate draw/pulse animation, guards, spinners, summary + cursor restore', async () => {
   // --- Version is read dynamically from package.json ------------------------
-  assert.equal(UI_VERSION, '0.2.3');
+  assert.equal(UI_VERSION, PACKAGE_VERSION);
 
   // --- Banner structure: lowercase 6-row wordmark, curved arch, metadata ----
   assert.equal(WORDMARK_ROWS.length, 6, '6-row lowercase wordmark with ascenders/descenders');
@@ -2730,7 +2733,7 @@ test('ui: lowercase openbridge wordmark, royal-blue arch, immediate draw/pulse a
   assert.ok(ARCH_ROWS.join('').includes('█') && ARCH_ROWS.join('').includes('▀') && ARCH_ROWS.join('').includes('▄'));
   const topRowAt = (col) => ARCH_ROWS.findIndex((row) => ([...row][col] || ' ').trim() !== '');
   assert.ok(topRowAt(Math.floor(WORDMARK_WIDTH / 2)) < topRowAt(0), 'arch rises in the center and spans under the wordmark');
-  const expectedMeta = 'Zero-Config Gateway for Claude Code  ·  openbridge v0.2.3';
+  const expectedMeta = `Zero-Config Gateway for Claude Code  ·  openbridge v${PACKAGE_VERSION}`;
   assert.equal(lines[9], expectedMeta);
   assert.equal(BANNER_SUBTITLE, 'Zero-Config Gateway for Claude Code');
   assert.equal(metadataLine(), expectedMeta);
@@ -2865,7 +2868,7 @@ test('ui: lowercase openbridge wordmark, royal-blue arch, immediate draw/pulse a
   // Every gathered detail appears in the summary panel.
   for (const expected of [
     'OPENBRIDGE',
-    'v0.2.3',
+    `v${PACKAGE_VERSION}`,
     'Installed',
     'v9.9.9',
     '/opt/opencode/bin/opencode',
@@ -3338,7 +3341,7 @@ test('ui: non-TTY / -p plain fallback has no ANSI or CR and keeps details', asyn
   assert.ok(out.includes('[openbridge]'));
   assert.ok(!out.includes('\x1b['), 'no ANSI escapes when disabled');
   assert.ok(!out.includes('\r'), 'no carriage returns when disabled');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.3'), 'plain settled banner frame printed once');
+  assert.ok(out.includes(`Zero-Config Gateway for Claude Code  ·  openbridge v${PACKAGE_VERSION}`), 'plain settled banner frame printed once');
   assert.ok(out.includes(ARCH_ROWS[1].trimEnd()), 'plain banner includes the bridge arch');
   for (const expected of [
     '/bin/opencode',
@@ -3383,8 +3386,8 @@ test('banner guards: CI/NO_COLOR/TERM=dumb static frames, narrow TTY animation, 
   await ui.banner();
   let out = stream.chunks.join('');
   assert.ok(!out.includes('\x1b['), 'CI frame has no ANSI/cursor controls');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.3'));
-  assert.equal((out.match(/openbridge v0.2.3/g) || []).length, 1, 'CI prints the settled frame once');
+  assert.ok(out.includes(`Zero-Config Gateway for Claude Code  ·  openbridge v${PACKAGE_VERSION}`));
+  assert.equal((out.match(new RegExp(`openbridge v${PACKAGE_VERSION_RE}`, 'g')) || []).length, 1, 'CI prints the settled frame once');
   assert.ok(out.includes(ARCH_ROWS[1].trimEnd()));
 
   // NO_COLOR on a TTY: clean uncolored fallback, no ANSI escapes.
@@ -3393,7 +3396,7 @@ test('banner guards: CI/NO_COLOR/TERM=dumb static frames, narrow TTY animation, 
   await ui.banner();
   out = stream.chunks.join('');
   assert.ok(!out.includes('\x1b['), 'NO_COLOR fallback has no ANSI codes');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.3'));
+  assert.ok(out.includes(`Zero-Config Gateway for Claude Code  ·  openbridge v${PACKAGE_VERSION}`));
 
   // TERM=dumb on a TTY: clean uncolored fallback.
   stream = makeStream();
@@ -3438,7 +3441,7 @@ test('banner guards: CI/NO_COLOR/TERM=dumb static frames, narrow TTY animation, 
   assert.ok(elapsed >= 450 && elapsed <= 700, `default animation completes quickly, took ${elapsed}ms`);
   out = stream.chunks.join('');
   assert.ok(out.includes('\x1b[?25h'), 'cursor restored on completion');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.3'), 'settled metadata line shown');
+  assert.ok(out.includes(`Zero-Config Gateway for Claude Code  ·  openbridge v${PACKAGE_VERSION}`), 'settled metadata line shown');
   assert.ok(!out.includes('\x1b[s') && !out.includes('\x1b[u'), 'no absolute cursor save/restore');
 });
 

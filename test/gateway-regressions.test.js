@@ -5,6 +5,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import http from 'node:http';
 
 import {
@@ -36,6 +37,8 @@ import {
   serveBridgeOpencodeConfig,
   serveBridgeTools,
 } from '../src/serve-tool-bridge.js';
+
+const PACKAGE_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -2111,7 +2114,7 @@ test('autoModeCompatibilityWarning and ui.summary autoModeNote reflect lane capa
   const chunks = [];
   const ui = createPreflight({ enabled: false, stream: { write: (s) => chunks.push(s) } });
   ui.summary({
-    installation: { installed: true, version: '0.2.3' },
+    installation: { installed: true, version: PACKAGE_VERSION },
     catalog: { total: 10, free: 2 },
     session: { mode: 'new', model: 'claude-code/opencode/iceman-free' },
     autoModeNote: 'unavailable (non-Claude lane; use shift+tab or acceptEdits)',
