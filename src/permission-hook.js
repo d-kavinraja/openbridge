@@ -186,6 +186,13 @@ function resolveWithinReadRoots(roots, base, candidate) {
   return null;
 }
 
+function isWithinClaudeSkills(base, candidate, env = process.env) {
+  for (const root of claudeSkillsReadRoots(env)) {
+    if (resolveWithinRoot(root, base, candidate)) return true;
+  }
+  return false;
+}
+
 function isBroadDeleteCommand(command) {
   return /(?:^|[;&|]\s*)rm\s+-(?:[a-z]*[rf][a-z]*)\s+(?:\/(?:\s|$)|~|\*|[A-Za-z]:[\\/])/i.test(command);
 }
@@ -489,6 +496,9 @@ function deleteDecision(tokens, cwd, workspaceRoot) {
   if (targets.some((t) => !insideWorkspace(cwd, t))) {
     return ask('Deleting paths outside the workspace requires approval.');
   }
+  if (targets.some((t) => isWithinClaudeSkills(cwd, t))) {
+    return ask('Deleting Claude skill files requires approval.');
+  }
   if (binary !== 'rm') return ask('Windows delete operations require approval.');
   return allow('Delete inside the workspace.');
 }
@@ -621,6 +631,9 @@ function fileDecision(payload) {
     if (!pathValue) return tool === 'Glob' || tool === 'Grep' ? allow('Workspace search is routine.') : ask('Read path is required.');
     if (resolveWithinReadRoots(readRoots, cwd, pathValue)) return allow('Read-only file inspection is routine.');
     return ask('File operations outside allowed read roots require approval.');
+  }
+  if (pathValue && isWithinClaudeSkills(cwd, pathValue, payload?.env)) {
+    return ask('Writing or editing Claude skill files requires approval.');
   }
   if (pathValue && resolveWithinRoot(workspaceRoot, cwd, pathValue) && !isSecretPath(resolveWithinRoot(workspaceRoot, cwd, pathValue))) {
     return allow('Workspace file operation is routine.');
