@@ -6811,6 +6811,231 @@ test('serveChat: repeated identical built-in edit rejects stop promptly with ste
   assert.ok(mock.calls.includes('DELETE /api/session/ses_x'), 'cleanup still runs');
 });
 
+test('buildServePrompt includes Windows Git Bash and Read-tool steering without exceeding the budget', () => {
+  const prompt = anthropicPromptText({
+    system: 'You are Claude Code.',
+    tools: [{ name: 'Read', description: 'Read a file', input_schema: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] } }],
+    messages: [{ role: 'user', content: 'Upgrade the website only plan now do not edit any files.' }],
+  });
+  if (process.platform === 'win32') {
+    assert.match(prompt, /Git Bash/);
+    assert.match(prompt, /never use PowerShell/i);
+    assert.match(prompt, /Prefer Claude Code Read\/Glob\/Grep/i);
+  }
+  assert.ok(prompt.length <= 64000);
+});
+
+test('serveChat: built-in skill permission translates only when Skill is declared and rejects with SKILL.md steering otherwise', async () => {
+  const list = [
+    { type: 'assistant', time: { created: 20 }, content: [{ type: 'tool', tool: 'skill', state: { status: 'pending', input: { name: 'frontend-design' } } }] },
+  ];
+  let replied = null;
+  const mock = serveMock({
+    lists: [list],
+    extra: ({ u, method, init }) => {
+      if (u.pathname === '/api/session/ses_x/permission' && method === 'GET') {
+        return jsonReply({ data: [{ id: 'per_skill', action: 'skill', resources: ['frontend-design'] }] });
+      }
+      if (u.pathname.endsWith('/reply') && method === 'POST') {
+        replied = JSON.parse(init.body);
+        return jsonReply({ data: {} });
+      }
+      return null;
+    },
+  });
+  const answer = await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: { messages: [{ role: 'user', content: 'use skill' }], tools: [{ name: 'Skill' }, { name: 'Read' }] },
+    fetchImpl: mock.fetchImpl,
+    pollMs: 1,
+    timeoutMs: 2000,
+  });
+  assert.equal(replied.decision, 'reject');
+  assert.equal(answer.toolCalls[0].name, 'Skill');
+  assert.deepEqual(answer.toolCalls[0].input, { skill: 'frontend-design' });
+
+  let undeclared = null;
+  const noSkillMock = serveMock({
+    lists: [list],
+    extra: ({ u, method, init }) => {
+      if (u.pathname === '/api/session/ses_x/permission' && method === 'GET') {
+        return jsonReply({ data: [{ id: 'per_skill', action: 'skill', resources: ['frontend-design'] }] });
+      }
+      if (u.pathname.endsWith('/reply') && method === 'POST') {
+        undeclared = JSON.parse(init.body);
+        return jsonReply({ data: {} });
+      }
+      return null;
+    },
+  });
+  await assert.rejects(
+    serveChat({
+      server: { url: 'http://serve.test', password: 'pw' },
+      modelId: 'm',
+      body: { messages: [{ role: 'user', content: 'use skill' }], tools: [{ name: 'Read' }] },
+      fetchImpl: noSkillMock.fetchImpl,
+      pollMs: 1,
+      timeoutMs: 2000,
+    }),
+    (err) => {
+      assert.equal(err.code, 'SERVE_PERMISSION_REJECTED');
+      return true;
+    },
+  );
+  assert.match(undeclared.message, /SKILL\.md/);
+});
+
+test('serveChat: intercepted built-in errors are not shown as misleading tool errors, genuine errors remain visible', async () => {
+  const intercepted = [];
+  const list = [
+    { type: 'assistant', time: { created: 20 }, content: [{ type: 'tool', tool: 'read', state: { status: 'error', input: { filePath: 'README.md' } } }] },
+  ];
+  const mock = serveMock({
+    lists: [list],
+    extra: ({ u, method }) => {
+      if (u.pathname === '/api/session/ses_x/permission' && method === 'GET') {
+        return jsonReply({ data: [{ id: 'per_read', action: 'read', resources: ['README.md'] }] });
+      }
+      return null;
+    },
+  });
+  const answer = await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: { messages: [{ role: 'user', content: 'read' }], tools: [{ name: 'Read' }] },
+    fetchImpl: mock.fetchImpl,
+    onProgress: (event) => intercepted.push(event),
+    pollMs: 1,
+    timeoutMs: 2000,
+  });
+  assert.equal(answer.toolCalls[0].name, 'Read');
+  assert.ok(!intercepted.some((e) => e.type === 'tool' && e.state === 'error'), 'intercepted call is not labeled as a tool error');
+
+  const genuine = [];
+  const genuineMock = serveMock({
+    lists: [[
+      { type: 'assistant', time: { created: 20, completed: 21 }, content: [{ type: 'tool', tool: 'read', state: { status: 'error', input: { filePath: 'README.md' } } }, { type: 'text', text: 'done' }] },
+      { type: 'idle', outcome: 'succeeded' },
+    ]],
+  });
+  await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: SESSION_BODY,
+    fetchImpl: genuineMock.fetchImpl,
+    onProgress: (event) => genuine.push(event),
+    pollMs: 1,
+    timeoutMs: 2000,
+  });
+  assert.ok(genuine.some((e) => e.type === 'tool' && e.state === 'error'), 'genuine error remains visible');
+});
+
+test('serveChat: exact adjacent duplicate reasoning is emitted once; non-adjacent repeats are preserved', async () => {
+  const block = 'Revising the plan: use POSIX shell commands and preserve the active user task.';
+  const seen = [];
+  const list = [
+    { type: 'assistant', time: { created: 20, completed: 21 }, content: [{ type: 'reasoning', text: block + block }, { type: 'text', text: 'done' }] },
+    { type: 'idle', outcome: 'succeeded' },
+  ];
+  const mock = serveMock({ lists: [list] });
+  await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: SESSION_BODY,
+    fetchImpl: mock.fetchImpl,
+    onProgress: (event) => { if (event.type === 'thinking') seen.push(event.delta); },
+    pollMs: 1,
+    timeoutMs: 2000,
+  });
+  const combined = seen.join('');
+  assert.equal((combined.match(/Revising the plan/g) || []).length, 1, 'exact adjacent duplicate is deduped');
+  assert.ok(combined.includes('preserve the active user task'));
+
+  const separator = '\n\n';
+  const spaced = [];
+  const spacedMock = serveMock({ lists: [[
+    { type: 'assistant', time: { created: 20, completed: 21 }, content: [{ type: 'reasoning', text: block + separator + block }, { type: 'text', text: 'done' }] },
+    { type: 'idle', outcome: 'succeeded' },
+  ]] });
+  await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: SESSION_BODY,
+    fetchImpl: spacedMock.fetchImpl,
+    onProgress: (event) => { if (event.type === 'thinking') spaced.push(event.delta); },
+    pollMs: 1,
+    timeoutMs: 2000,
+  });
+  assert.equal((spaced.join('').match(/Revising the plan/g) || []).length, 1, 'whitespace-separated duplicate is deduped');
+
+  const across = [];
+  const acrossMock = serveMock({ lists: [
+    [{ type: 'assistant', id: 'a1', time: { created: 20 }, content: [{ type: 'reasoning', text: block }] }],
+    [{ type: 'assistant', id: 'a2', time: { created: 30, completed: 31 }, content: [{ type: 'reasoning', text: block }, { type: 'text', text: 'done' }] }, { type: 'idle', outcome: 'succeeded' }],
+  ] });
+  await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: SESSION_BODY,
+    fetchImpl: acrossMock.fetchImpl,
+    onProgress: (event) => { if (event.type === 'thinking') across.push(event.delta); },
+    pollMs: 1,
+    timeoutMs: 2000,
+  });
+  assert.equal((across.join('').match(/Revising the plan/g) || []).length, 2, 'non-adjacent repeat across a step boundary is preserved');
+});
+
+test('serveChat: built-in write/edit permission is rejected then translated to Claude Code tool calls', async () => {
+  const tsx = 'export function LiveFlow() {\n  const label = "live";\n  return <div>{label}</div>;\n}\n';
+  const cases = [
+    {
+      action: 'write',
+      part: { type: 'tool', tool: 'write', state: { status: 'pending', input: { filePath: 'C:/repo/website/src/components/ui/live-architecture-flow.tsx', content: tsx } } },
+      expectedName: 'Write',
+      expectedInput: { file_path: 'C:/repo/website/src/components/ui/live-architecture-flow.tsx', content: tsx },
+    },
+    {
+      action: 'edit',
+      part: { type: 'tool', tool: 'edit', state: { status: 'pending', input: { filePath: 'C:/repo/website/src/components/ui/live-architecture-flow.tsx', oldString: 'const label = "live";', newString: 'const label = "updated";', replaceAll: false } } },
+      expectedName: 'Edit',
+      expectedInput: { file_path: 'C:/repo/website/src/components/ui/live-architecture-flow.tsx', old_string: 'const label = "live";', new_string: 'const label = "updated";', replace_all: false },
+    },
+  ];
+  for (const c of cases) {
+    let replied = null;
+    const list = [
+      { type: 'assistant', time: { created: 20 }, content: [c.part] },
+    ];
+    const mock = serveMock({
+      lists: [list],
+      extra: ({ u, method, init }) => {
+        if (u.pathname === '/api/session/ses_x/permission' && method === 'GET') {
+          return jsonReply({ data: [{ id: `per_${c.action}`, action: c.action, resources: ['C:/repo/website/src/components/ui/live-architecture-flow.tsx'] }] });
+        }
+        if (u.pathname.endsWith('/reply') && method === 'POST') {
+          replied = JSON.parse(init.body);
+          return jsonReply({ data: {} });
+        }
+        return null;
+      },
+    });
+    const answer = await serveChat({
+      server: { url: 'http://serve.test', password: 'pw' },
+      modelId: 'm',
+      body: { messages: [{ role: 'user', content: 'upgrade' }], tools: [{ name: 'Read' }, { name: c.expectedName }] },
+      fetchImpl: mock.fetchImpl,
+      pollMs: 1,
+      timeoutMs: 2000,
+    });
+    assert.equal(replied.decision, 'reject', `${c.action} is never executed in OpenCode`);
+    assert.equal(answer.toolCalls.length, 1);
+    assert.equal(answer.toolCalls[0].name, c.expectedName);
+    assert.deepEqual(answer.toolCalls[0].input, c.expectedInput);
+    assert.ok(mock.calls.includes('DELETE /api/session/ses_x'), 'cleanup runs');
+  }
+});
+
 test('opencode route never probes any legacy HTTP lane base when serve fails', async (t) => {
   const httpCalls = [];
   const fetchImpl = async (url) => {
@@ -8106,6 +8331,93 @@ test('anthropicPromptText: preserves full multi-turn history, system, tools and 
   assert.ok(bounded.includes('TURN_199'), 'newest turn is retained');
   assert.ok(!bounded.includes('TURN_0 '), 'oldest turn is dropped first');
   assert.ok(bounded.includes('earlier conversation omitted'), 'truncation is disclosed');
+});
+
+test('anthropicPromptText: pinned task survives compact tool headers and long tool-result history', () => {
+  const task = `@C:\\Users\\SEC\\.claude\\skills\\frontend-design\\\nUpgrade the OpenBridge GitHub Pages website.\n${'background context '.repeat(700)}\nonly plan now do not edit any files.`;
+  const tools = Array.from({ length: 15 }, (_, i) => ({
+    name: i === 0 ? 'Write' : `Tool${i}`,
+    description: 'verbose description '.repeat(300),
+    input_schema: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string', description: 'long parameter documentation '.repeat(100) },
+        content: { type: 'string' },
+      },
+      required: ['file_path'],
+    },
+  }));
+  const messages = [{ role: 'user', content: task }];
+  for (let i = 0; i < 15; i += 1) {
+    messages.push({ role: 'assistant', content: [{ type: 'tool_use', id: `t${i}`, name: 'Tool1', input: { file_path: 'website/src/index.css' } }] });
+    messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: `t${i}`, content: `result-${i} ` + 'r'.repeat(3000) }] });
+  }
+  const prompt = anthropicPromptText({ system: 'You are Claude Code. ' + 's'.repeat(30000), tools, messages });
+  assert.ok(prompt.length <= 64000);
+  assert.ok(prompt.includes('GitHub Pages'), 'original task survives compaction');
+  assert.ok(prompt.includes('frontend-design'), 'attached task detail survives');
+  assert.ok(prompt.includes('only plan now do not edit any files'), 'trailing user constraint survives');
+  assert.ok(prompt.includes('Write') && prompt.includes('file_path'), 'compact tool schema remains usable');
+  assert.ok(prompt.includes('earlier conversation omitted'), 'older history omission is disclosed');
+  assert.ok(!prompt.includes('verbose description '.repeat(20)), 'bloated tool documentation is not copied');
+});
+
+test('anthropicPromptText: oversized tool results are head+tail capped and continuation pins the prior task', () => {
+  const task = 'Upgrade the GitHub Pages site with the frontend-design skill and keep the hero lede intact.';
+  const huge = 'line one\n' + 'M'.repeat(61900) + '\nLAST_LINE_MARKER';
+  const prompt = anthropicPromptText({
+    system: 'You are Claude Code.',
+    tools: [{ name: 'Read', description: 'Read file', input_schema: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] } }],
+    messages: [
+      { role: 'user', content: task },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'r1', name: 'Read', input: { file_path: 'website/src/components/ui/openbridge-landing.tsx' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'r1', content: huge }] },
+      { role: 'user', content: 'continue' },
+    ],
+  });
+  assert.ok(prompt.includes(task), 'prior substantive task is pinned');
+  assert.ok(prompt.includes('Latest continuation'), 'continuation is labeled');
+  assert.ok(prompt.includes('tool output truncated'), 'large tool result has an explicit truncation notice');
+  assert.ok(prompt.includes('LAST_LINE_MARKER'), 'tail of large tool result is preserved');
+  assert.ok(!prompt.includes('M'.repeat(20000)), 'large tool result is capped');
+  assert.ok(prompt.length <= 64000);
+});
+
+test('anthropicPromptText: active task survives long multi-turn history and works for native bridge lanes', () => {
+  const task = 'Implement the website redesign, then verify the build. only plan now do not edit any files.';
+  const messages = [{ role: 'user', content: task }];
+  for (let i = 0; i < 80; i += 1) {
+    messages.push({
+      role: 'assistant',
+      content: [{ type: 'tool_use', id: `t${i}`, name: 'Bash', input: { command: 'echo ok' } }],
+    });
+    messages.push({
+      role: 'user',
+      content: [{ type: 'tool_result', tool_use_id: `t${i}`, content: `turn-${i} ` + 'x'.repeat(1000) }],
+    });
+  }
+  for (const useNativeToolBridge of [false, true]) {
+    const prompt = anthropicPromptText(
+      {
+        system: 'You are Claude Code.',
+        tools: [{ name: 'Bash', description: 'Run shell', input_schema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } }],
+        messages,
+      },
+      { useNativeToolBridge },
+    );
+    assert.ok(prompt.includes(task), `task survives (native=${useNativeToolBridge})`);
+    assert.ok(prompt.includes('earlier conversation omitted'), 'old history omission is disclosed');
+    assert.ok(prompt.length <= 64000);
+  }
+});
+
+test('anthropicPromptText: oversized single task keeps head and tail with explicit marker', () => {
+  const task = 'GOAL_START ' + 'g'.repeat(30000) + ' ONLY_PLAN_CLOSING_CONSTRAINT';
+  const prompt = anthropicPromptText({ system: 's', tools: [{ name: 'Read', input_schema: { type: 'object', properties: {} } }], messages: [{ role: 'user', content: task }] });
+  assert.ok(prompt.includes('GOAL_START'), 'opening goal preserved');
+  assert.ok(prompt.includes('ONLY_PLAN_CLOSING_CONSTRAINT'), 'closing constraint preserved');
+  assert.ok(prompt.includes('middle of prompt truncated'), 'middle omission marker present');
+  assert.ok(prompt.length <= 64000);
 });
 
 test('anthropicPromptText: newest /security-audit instruction survives huge trailing system reminders', () => {

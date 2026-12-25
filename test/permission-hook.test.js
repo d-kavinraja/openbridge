@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bashDecision, decide } from '../src/permission-hook.js';
@@ -51,6 +51,100 @@ test('permission hook allows routine development commands', async (t) => {
   for (const command of allowed) {
     assert.equal(decision({ tool_name: 'Bash', tool_input: { command }, cwd }), 'allow', command);
   }
+});
+
+test('permission hook allows read-only sed/findstr and repo-root cd, but asks on escapes/unsafe forms', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ob-hook-readonly-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const website = join(root, 'website');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(join(root, '.git'), { recursive: true });
+  await mkdir(website, { recursive: true });
+  const allow = [
+    `cd "${root}" && sed -n '1,260p' website/src/index.css`,
+    `cd "${root}" && sed -n '1,260p' README.md`,
+    `sed -n '1,50p;80,100p' README.md`,
+    `sed -n '/pattern/p' README.md`,
+    `sed -E -n '1,100p' README.md`,
+    'findstr /n "foo" src\\proxy.js',
+    'cd ..',
+  ];
+  for (const command of allow) {
+    assert.equal(decision({ tool_name: 'Bash', tool_input: { command }, cwd: website }), 'allow', command);
+  }
+  const ask = [
+    'cd ../..',
+    'cd C:\\Windows',
+    'cd ~/.claude',
+    `sed -i 's/a/b/' README.md`,
+    `sed -in 's/a/b/' README.md`,
+    `sed -f script.sed README.md`,
+    `sed 's/a/b/e' README.md`,
+    `sed -n '1,10p; w out.txt' README.md`,
+    `sed -n '1p' C:\\Users\\SEC\\.claude\\settings.json`,
+    `sed -n '1p' README.md > out.txt`,
+    'awk \'{system("id")}\' README.md',
+    'node -e "console.log(1)"',
+    'findstr /f:secrets.txt "foo" README.md',
+  ];
+  for (const command of ask) {
+    assert.equal(decision({ tool_name: 'Bash', tool_input: { command }, cwd: website }), 'ask', command);
+  }
+});
+
+test('permission hook allows realpath-verified read-only skills reads but blocks secrets and writes', async () => {
+  const home = homedir();
+  const skills = join(home, '.claude', 'skills');
+  const skillFile = join(skills, 'frontend-design', 'SKILL.md');
+  const settings = join(home, '.claude', 'settings.json');
+  const credentials = join(home, '.claude', '.credentials.json');
+  for (const tool of ['Read', 'Glob', 'Grep']) {
+    assert.equal(decision({ tool_name: tool, tool_input: { file_path: skillFile, path: skillFile }, cwd: skills }), 'allow', tool);
+  }
+  for (const tool of ['Write', 'Edit', 'MultiEdit']) {
+    assert.equal(decision({ tool_name: tool, tool_input: { file_path: skillFile }, cwd: skills }), 'ask', tool);
+  }
+  for (const command of [
+    `ls "${skills}"`,
+    `cat "${skillFile}"`,
+    `sed -n '1,20p' "${skillFile}"`,
+    `find "${skills}" -maxdepth 2 -type f`,
+    `grep -n "name" "${skillFile}"`,
+    `rg -n "name" "${skills}"`,
+  ]) {
+    assert.equal(decision({ tool_name: 'Bash', tool_input: { command }, cwd: home }), 'allow', command);
+  }
+  for (const command of [
+    `cat "${settings}"`,
+    `cat "${credentials}"`,
+    `cat "${skills}\\..\\settings.json"`,
+    `ls "${skills}" && cat "${settings}"`,
+    `find "${skills}" -exec sh -c 'id' \\;`,
+    'find . -delete',
+  ]) {
+    assert.equal(decision({ tool_name: 'Bash', tool_input: { command }, cwd: skills }), 'ask', command);
+  }
+  assert.equal(decision({ tool_name: 'Read', tool_input: { file_path: settings }, cwd: home }), 'ask');
+  assert.equal(decision({ tool_name: 'Read', tool_input: { file_path: credentials }, cwd: home }), 'ask');
+});
+
+test('permission hook distinguishes PowerShell-in-Git-Bash from destructive Bash commands', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'ob-hook-ps-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const ps = decision({ tool_name: 'Bash', tool_input: { command: 'Get-Content package.json | Select-Object -First 120' }, cwd });
+  assert.equal(ps, 'ask');
+  const psReason = bashDecision({ tool_input: { command: 'Get-Content package.json | Select-Object -First 120' }, cwd }).hookSpecificOutput.permissionDecisionReason;
+  assert.match(psReason, /PowerShell syntax is not executable in Git Bash/);
+  assert.doesNotMatch(psReason, /Potentially destructive/);
+  const psBacktick = bashDecision({ tool_input: { command: '$c = Get-Content package.json; $c[1] -join "`n"' }, cwd }).hookSpecificOutput;
+  assert.equal(psBacktick.permissionDecision, 'ask');
+  assert.match(psBacktick.permissionDecisionReason, /PowerShell syntax is not executable in Git Bash/);
+  const dangerous = bashDecision({ tool_input: { command: 'rm -rf / && Get-Content foo' }, cwd }).hookSpecificOutput;
+  assert.equal(dangerous.permissionDecision, 'ask');
+  assert.match(dangerous.permissionDecisionReason, /Potentially destructive/);
+  const backtick = bashDecision({ tool_input: { command: 'echo `id`' }, cwd }).hookSpecificOutput;
+  assert.equal(backtick.permissionDecision, 'ask');
+  assert.match(backtick.permissionDecisionReason, /Potentially destructive/);
 });
 
 test('permission hook blocks inline code and shell wrappers', async (t) => {

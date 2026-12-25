@@ -6,8 +6,9 @@
 // fail-closed PreToolUse decision. Risky or uncertain commands return "ask" so
 // Claude Code still prompts; malformed input never crashes or hangs.
 
-import { readFileSync } from 'node:fs';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 
 const ALLOW_BINARIES = new Set([
   'ls', 'dir', 'pwd', 'cat', 'type', 'head', 'tail', 'wc', 'grep', 'rg',
@@ -36,8 +37,9 @@ const DANGEROUS_PATTERNS = [
   /\b(?:wget)\b/i,
   /\b(?:sh|bash|zsh|fish|pwsh|powershell|cmd(?:\.exe)?)\b/i,
   /\b(?:eval|base64\s+(?:-d|--decode))\b/i,
-  /\$\(|`/,
+  /\$\(/,
   /\|\s*(?:sh|bash|zsh|pwsh|powershell|cmd(?:\.exe)?|iex)\b/i,
+  /(?:^|[;&|]\s*)rm\s+-(?:[a-z]*[rf][a-z]*)\s+(?:\/(?:\s|$)|~|\*|[A-Za-z]:[\\/])/i,
   /\bgit\s+(?:push\s+(?:--force|-f\b)|reset\s+--hard|clean\s+-(?:[a-z]*f|f))/i,
 ];
 
@@ -46,7 +48,13 @@ const SECRET_PATTERNS = [
   /(?:^|[\s"'/\\])(?:id_rsa|id_ed25519|id_ecdsa)(?:[\s"'/\\]|$)/i,
   /(?:^|[\s"'/\\])\.env(?:\.[A-Za-z0-9_-]+)?(?:[\s"'/\\]|$)/i,
   /(?:^|[\s"'/\\])(?:auth\.json|credentials(?:\.json)?)(?:[\s"'/\\]|$)/i,
+  /(?:^|[\s"'/\\])\.credentials(?:\.json)?(?:[\s"'/\\]|$)/i,
+  /(?:^|[\s"'/\\])(?:settings(?:\.local)?\.json)(?:[\s"'/\\]|$)/i,
+  /(?:^|[\s"'/\\])[^\s"'/\\]+\.(?:pem|key)(?:[\s"'/\\]|$)/i,
 ];
+
+const POWERSHELL_IN_BASH_RE = /(?:^|[;&|]\s*)(?:get|select|write|out|set|new|remove|start|stop|invoke)-[a-z]+(?:\b|-)|\$null\b|`[nrt]/i;
+const BACKTICK_RE = /`/;
 
 function ask(reason) {
   return {
@@ -81,6 +89,220 @@ function resolveInWorkspace(cwd, candidate) {
 
 function insideWorkspace(cwd, candidate) {
   return Boolean(resolveInWorkspace(cwd, candidate));
+}
+
+/** Find the repository root without spawning a subprocess. */
+function findWorkspaceRoot(startCwd, env = process.env) {
+  const explicit = typeof env?.OPENBRIDGE_WORKSPACE_ROOT === 'string' ? env.OPENBRIDGE_WORKSPACE_ROOT.trim() : '';
+  if (explicit) {
+    try {
+      const root = resolve(explicit);
+      if (existsSync(root)) return root;
+    } catch { /* fall through */ }
+  }
+  let current = resolve(startCwd || process.cwd());
+  for (;;) {
+    try {
+      if (existsSync(resolve(current, '.git'))) return current;
+    } catch { /* keep walking */ }
+    const parent = dirname(current);
+    if (!parent || parent === current) return resolve(startCwd || process.cwd());
+    current = parent;
+  }
+}
+
+/** Resolve a path within a fixed workspace root and reject symlink escapes. */
+function resolveWithinRoot(root, base, candidate) {
+  if (!candidate || typeof candidate !== 'string') return null;
+  const raw = candidate.trim().replace(/^["']|["']$/g, '');
+  if (!raw || raw.startsWith('~') || raw === '$HOME' || raw === '%USERPROFILE%') return null;
+  // A bare drive-relative path such as C:Windows is ambiguous on Windows;
+  // fail closed so it cannot silently resolve inside the workspace.
+  if (/^[A-Za-z]:(?![\\/])/.test(raw)) return null;
+  const rootPath = resolve(root || process.cwd());
+  const basePath = resolve(base || rootPath);
+  const target = isAbsolute(raw) ? resolve(raw) : resolve(basePath, raw);
+  const rel = relative(rootPath, target);
+  const lexicallyInside = !rel.startsWith('..') && !isAbsolute(rel);
+  try {
+    const realRoot = existsSync(rootPath) ? realpathSync(rootPath) : rootPath;
+    if (existsSync(target)) {
+      const realTarget = realpathSync(target);
+      const realRel = relative(realRoot, realTarget);
+      const reallyInside = !realRel.startsWith('..') && !isAbsolute(realRel);
+      if (!reallyInside) return null;
+      return target;
+    }
+  } catch { /* missing target validates lexically */ }
+  return lexicallyInside ? target : null;
+}
+
+function isSecretPath(candidate) {
+  const raw = String(candidate || '');
+  if (SECRET_PATTERNS.some((re) => re.test(raw))) return true;
+  try {
+    if (existsSync(raw)) {
+      const real = realpathSync(raw);
+      if (SECRET_PATTERNS.some((re) => re.test(real))) return true;
+    }
+  } catch { /* fail closed when canonicalization fails */ return true; }
+  return false;
+}
+
+function claudeSkillsReadRoots(env = process.env) {
+  const home = env?.USERPROFILE || env?.HOME || homedir();
+  if (!home) return [];
+  const candidates = [
+    resolve(home, '.claude', 'skills'),
+    resolve(home, '.agents', 'skills'),
+  ];
+  const roots = [];
+  for (const candidate of candidates) {
+    try {
+      if (existsSync(candidate)) {
+        const real = realpathSync(candidate);
+        if (!roots.some((root) => resolve(root).toLowerCase() === resolve(real).toLowerCase())) roots.push(real);
+      } else if (!roots.some((root) => resolve(root).toLowerCase() === candidate.toLowerCase())) {
+        roots.push(candidate);
+      }
+    } catch { /* ignore unavailable skills root */ }
+  }
+  return roots;
+}
+
+function readRootsFor(workspaceRoot, env = process.env) {
+  const roots = [workspaceRoot];
+  for (const skills of claudeSkillsReadRoots(env)) {
+    if (!roots.some((root) => resolve(root).toLowerCase() === resolve(skills).toLowerCase())) roots.push(skills);
+  }
+  return roots;
+}
+
+function resolveWithinReadRoots(roots, base, candidate) {
+  for (const root of roots) {
+    const target = resolveWithinRoot(root, base, candidate);
+    if (target && !isSecretPath(target)) return target;
+  }
+  return null;
+}
+
+function isBroadDeleteCommand(command) {
+  return /(?:^|[;&|]\s*)rm\s+-(?:[a-z]*[rf][a-z]*)\s+(?:\/(?:\s|$)|~|\*|[A-Za-z]:[\\/])/i.test(command);
+}
+
+function sedFlags(args) {
+  const allowed = new Set(['-n', '-E', '-r', '--quiet', '--silent', '--regexp-extended']);
+  for (const arg of args) {
+    if (!arg.startsWith('-') || arg === '-') return null;
+    if (!allowed.has(arg)) return null;
+  }
+  return allowed;
+}
+
+function sedScriptIsSafe(script) {
+  const value = String(script || '');
+  if (!value.trim()) return false;
+  // Reject write/read/execute sed commands and substitution flags that can
+  // execute or write. Fail closed whenever the grammar is not clear here.
+  if (/(?:^|[;\s}])(?:[0-9$,]*|\/[^/]*\/)?\s*(?:e|w|W|r|R)(?:\s|$|[;}])/.test(value)) return false;
+  if (/\b(?:e|w|W|r|R)\b/.test(value)) return false;
+  const sub = value.match(/s(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1([a-zA-Z]*)/);
+  if (sub && /[ewrR]/.test(sub[2] || '')) return false;
+  return true;
+}
+
+function sedDecision(args, cwd, workspaceRoot, readRoots = [workspaceRoot]) {
+  if (!args.length) return null;
+  if (!sedFlags(args.filter((arg) => arg.startsWith('-')))) {
+    return ask('Unsupported or mutating sed options require approval.');
+  }
+  const flags = args.filter((arg) => arg.startsWith('-'));
+  const rest = args.filter((arg) => !arg.startsWith('-'));
+  if (args.some((arg) => /^-[^-]*[if]/.test(arg) || /^--in-place|^--file/i.test(arg))) {
+    return ask('Mutating or script-file sed options require approval.');
+  }
+  if (!flags.some((flag) => flag === '-n' || flag === '--quiet' || flag === '--silent')) {
+    return ask('Only read-only sed -n print/substitute forms are auto-approved.');
+  }
+  if (rest.length < 2) return ask('sed requires a script and an in-workspace file for auto-approval.');
+  const script = rest[0];
+  if (!sedScriptIsSafe(script)) return ask('sed script contains a mutating or unsafe command.');
+  const files = rest.slice(1);
+  if (!files.length) return ask('sed requires an in-workspace file for auto-approval.');
+  for (const file of files) {
+    if (!resolveWithinReadRoots(readRoots, cwd, file)) {
+      return ask('sed target is outside the workspace requires approval.');
+    }
+  }
+  return allow('Read-only sed inspection.');
+}
+
+function findstrDecision(args, cwd, workspaceRoot, readRoots = [workspaceRoot]) {
+  if (!args.length) return null;
+  const files = [];
+  for (const arg of args) {
+    if (/^\/[fg]:/i.test(arg)) return ask('findstr file-list options require approval.');
+  }
+  let sawPattern = false;
+  for (const arg of args) {
+    if (arg.startsWith('/') && !isAbsolute(arg)) continue;
+    if (!sawPattern) { sawPattern = true; continue; }
+    files.push(arg);
+  }
+  for (const file of files) {
+    if (!resolveWithinReadRoots(readRoots, cwd, file)) {
+      return ask('findstr target is outside the workspace requires approval.');
+    }
+  }
+  return allow('Read-only findstr inspection.');
+}
+
+function findDecision(args, cwd, readRoots) {
+  if (args.some((arg) => /^-(?:exec|execdir|ok|okdir|delete|fls|fprint|fprint0|fprintf)$/i.test(arg))) {
+    return ask('find actions that execute or write require approval.');
+  }
+  const paths = [];
+  for (const arg of args) {
+    if (arg === '!' || arg === '(' || arg === ')') continue;
+    if (arg.startsWith('-')) break;
+    paths.push(arg);
+  }
+  if (!paths.length) paths.push('.');
+  for (const candidate of paths) {
+    if (!resolveWithinReadRoots(readRoots, cwd, candidate)) {
+      return ask('find target is outside allowed read roots.');
+    }
+  }
+  return allow('Read-only find inspection.');
+}
+
+function readOnlyPathDecision(binary, args, cwd, readRoots) {
+  const pathBinaries = new Set([
+    'ls', 'dir', 'cat', 'type', 'head', 'tail', 'wc', 'grep', 'rg', 'stat',
+    'du', 'df', 'file', 'diff', 'comm', 'sort', 'uniq', 'cut', 'tr',
+  ]);
+  if (!pathBinaries.has(binary)) return null;
+  const positional = [];
+  let skipNext = false;
+  const valueFlags = new Set(['-n', '-c', '-m', '-e', '-f', '-A', '-B', '-C', '-d', '-k', '-o', '--regexp', '--file', '--max-count', '--include', '--exclude', '--ignore']);
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (skipNext) { skipNext = false; continue; }
+    if (arg === '-') continue;
+    if (arg.startsWith('-')) {
+      if (valueFlags.has(arg)) skipNext = true;
+      continue;
+    }
+    positional.push(arg);
+  }
+  const isGrepLike = binary === 'grep' || binary === 'rg';
+  const paths = isGrepLike ? positional.slice(1) : positional;
+  for (const candidate of paths) {
+    if (!resolveWithinReadRoots(readRoots, cwd, candidate)) {
+      return ask('Read-only command target is outside allowed read roots.');
+    }
+  }
+  return null;
 }
 
 function splitSegments(command) {
@@ -148,6 +370,12 @@ function tokenize(segment) {
       continue;
     }
     if (c === '\\' && quote !== "'") {
+      // Preserve Windows separators inside double quotes; outside quotes keep
+      // the existing shell-style escape behavior.
+      if (quote === '"') {
+        current += c;
+        continue;
+      }
       escaped = true;
       continue;
     }
@@ -300,13 +528,21 @@ function inlineCodeDecision(binary, args) {
 
 function bashDecision(payload) {
   const command = payload?.tool_input?.command;
-  const workspaceRoot = payload?.cwd || process.cwd();
-  let currentCwd = workspaceRoot;
+  const payloadCwd = payload?.cwd || process.cwd();
+  const workspaceRoot = findWorkspaceRoot(payloadCwd, payload?.env);
+  const readRoots = readRootsFor(workspaceRoot, payload?.env);
+  let currentCwd = resolve(payloadCwd);
   if (typeof command !== 'string' || !command.trim()) return ask('Empty command requires approval.');
   if (SECRET_PATTERNS.some((re) => re.test(command))) {
     return ask('Commands that read credential or secret files require approval.');
   }
   if (DANGEROUS_PATTERNS.some((re) => re.test(command))) {
+    return ask('Potentially destructive or remote-execution command requires approval.');
+  }
+  if (POWERSHELL_IN_BASH_RE.test(command)) {
+    return ask('PowerShell syntax is not executable in Git Bash; use Read/Glob/Grep or POSIX shell syntax.');
+  }
+  if (BACKTICK_RE.test(command)) {
     return ask('Potentially destructive or remote-execution command requires approval.');
   }
   const stripped = command.replace(/(?:^|\s)\d?>&\d+/g, ' ');
@@ -325,13 +561,28 @@ function bashDecision(payload) {
     if (!binary) return ask('Unparseable command requires approval.');
     if (binary === 'cd') {
       if (args.length > 1) return ask('Complex cd command requires approval.');
-      const target = args.length ? resolveInWorkspace(currentCwd, args[0]) : null;
+      const target = args.length ? resolveWithinRoot(workspaceRoot, currentCwd, args[0]) : resolveWithinRoot(workspaceRoot, currentCwd, workspaceRoot);
       if (!target) return ask('Changing outside the workspace requires approval.');
       currentCwd = target;
       continue;
     }
     if (['rm', 'rmdir', 'del', 'rd', 'erase', 'remove-item'].includes(binary)) {
       const decision = deleteDecision(tokens.slice(index), currentCwd, workspaceRoot);
+      if (decision.hookSpecificOutput.permissionDecision !== 'allow') return decision;
+      continue;
+    }
+    if (binary === 'sed') {
+      const decision = sedDecision(args, currentCwd, workspaceRoot, readRoots);
+      if (decision.hookSpecificOutput.permissionDecision !== 'allow') return decision;
+      continue;
+    }
+    if (binary === 'findstr') {
+      const decision = findstrDecision(args, currentCwd, workspaceRoot, readRoots);
+      if (decision.hookSpecificOutput.permissionDecision !== 'allow') return decision;
+      continue;
+    }
+    if (binary === 'find') {
+      const decision = findDecision(args, currentCwd, readRoots);
       if (decision.hookSpecificOutput.permissionDecision !== 'allow') return decision;
       continue;
     }
@@ -348,6 +599,11 @@ function bashDecision(payload) {
     if (binary === 'curl') {
       const decision = curlDecision(tokens.slice(index));
       if (decision.hookSpecificOutput.permissionDecision !== 'allow') return decision;
+      continue;
+    }
+    if (['ls', 'dir', 'cat', 'type', 'head', 'tail', 'wc', 'grep', 'rg', 'stat', 'du', 'df', 'file', 'diff', 'comm', 'sort', 'uniq', 'cut', 'tr'].includes(binary)) {
+      const readOnlyDecision = readOnlyPathDecision(binary, args, currentCwd, readRoots);
+      if (readOnlyDecision) return readOnlyDecision;
     }
   }
   return allow('Routine development command.');
@@ -356,12 +612,19 @@ function bashDecision(payload) {
 function fileDecision(payload) {
   const input = payload?.tool_input && typeof payload.tool_input === 'object' ? payload.tool_input : {};
   const cwd = payload?.cwd || process.cwd();
+  const workspaceRoot = findWorkspaceRoot(cwd, payload?.env);
+  const readRoots = readRootsFor(workspaceRoot, payload?.env);
   const pathValue = input.file_path || input.path || input.notebook_path || input.target_file;
-  if (payload?.tool_name === 'Glob' || payload?.tool_name === 'Grep') {
-    if (!pathValue || insideWorkspace(cwd, pathValue)) return allow('Workspace search is routine.');
-    return ask('Searching outside the workspace requires approval.');
+  const tool = String(payload?.tool_name || '');
+  const readOnlyTool = tool === 'Read' || tool === 'Glob' || tool === 'Grep';
+  if (readOnlyTool) {
+    if (!pathValue) return tool === 'Glob' || tool === 'Grep' ? allow('Workspace search is routine.') : ask('Read path is required.');
+    if (resolveWithinReadRoots(readRoots, cwd, pathValue)) return allow('Read-only file inspection is routine.');
+    return ask('File operations outside allowed read roots require approval.');
   }
-  if (pathValue && insideWorkspace(cwd, pathValue)) return allow('Workspace file operation is routine.');
+  if (pathValue && resolveWithinRoot(workspaceRoot, cwd, pathValue) && !isSecretPath(resolveWithinRoot(workspaceRoot, cwd, pathValue))) {
+    return allow('Workspace file operation is routine.');
+  }
   return ask('File operations outside the workspace require approval.');
 }
 

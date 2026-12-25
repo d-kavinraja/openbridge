@@ -3316,12 +3316,23 @@ const CLAUDE_CONTROL_BLOCK_RE = new RegExp(
   'gi',
 );
 const CLAUDE_CONTROL_TAG_ONLY_RE = new RegExp(`</?(?:${[...CLAUDE_CONTROL_TAGS, 'command-args'].join('|')})\\b[^>]*>`, 'gi');
-const SERVE_BRIDGE_PROMPT =
-  'You are a helpful coding assistant answering through OpenBridge, the gateway between Claude Code and OpenCode. Follow the conversation history and the latest user request.';
+function serveBridgePrompt() {
+  const base =
+    'You are a helpful coding assistant answering through OpenBridge, the gateway between Claude Code and OpenCode. Follow the conversation history and the latest user request.';
+  if (process.platform !== 'win32') return base;
+  return (
+    `${base} Environment: Claude Code's Bash tool executes Git Bash (/usr/bin/bash, POSIX syntax), ` +
+    'not PowerShell. Never use PowerShell cmdlets (Get-ChildItem, Get-Content, Select-Object, Write-Output), `$null`, or PowerShell backtick escapes. ' +
+    'Prefer Claude Code Read/Glob/Grep for repository and ~/.claude/skills files; use POSIX shell syntax otherwise.'
+  );
+}
 const SERVE_TEXT_ONLY_PROMPT =
   'No client tools are available for this request. Reply directly in plain text and do not call any OpenCode built-in tools.';
 const DEFAULT_SERVE_PROMPT_MAX_CHARS = 64000;
 const SERVE_REMINDER_MAX_CHARS = 4000;
+const DEFAULT_SERVE_TOOL_RESULT_MAX_CHARS = 14000;
+const MAX_SERVE_TOOL_SECTION_CHARS = 9000;
+const MAX_SERVE_SYSTEM_SECTION_CHARS = 9000;
 const SERVE_TOOL_CALL_OPEN = '<openbridge_tool_call>';
 const SERVE_TOOL_CALL_CLOSE = '</openbridge_tool_call>';
 
@@ -3346,6 +3357,97 @@ function truncateMiddle(text, maxChars) {
   const head = Math.ceil(remaining * 0.65);
   const tail = remaining - head;
   return value.slice(0, head) + marker + (tail > 0 ? value.slice(-tail) : '');
+}
+
+/** Explicit head+tail truncation for prompt/tool blocks; never silently slice mid-file. */
+function truncateHeadTail(text, maxChars, label) {
+  const value = String(text || '');
+  if (!maxChars || value.length <= maxChars) return { text: value, truncated: false, omitted: 0 };
+  const omitted = value.length - maxChars;
+  const marker = `\n[... ${label || 'content'} truncated (${omitted} chars omitted) — request a narrower range or use grep ...]\n`;
+  if (maxChars <= marker.length + 2) {
+    return { text: value.slice(0, Math.max(0, maxChars)), truncated: true, omitted };
+  }
+  const remaining = maxChars - marker.length;
+  const head = Math.ceil(remaining * 0.6);
+  const tail = remaining - head;
+  return { text: value.slice(0, head) + marker + (tail > 0 ? value.slice(-tail) : ''), truncated: true, omitted };
+}
+
+/** True when a short user message is only an approval/continuation of the prior task. */
+function isServeContinuationText(text) {
+  const value = String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!value || value.length > 80) return false;
+  return /^(?:continue|proceed|go ahead|keep going|retry|try again|yes|yep|ok|okay|do it|proceed to|go on|carry on)\b/.test(value);
+}
+
+/** Extract textual user content (excluding tool_result-only blocks). */
+/** Collapse an exact adjacent duplicate reasoning block (whitespace-separated or concatenated). */
+function dedupeAdjacentReasoning(text) {
+  let value = String(text || '');
+  const minBlock = 40;
+  for (let pass = 0; pass < 3; pass += 1) {
+    let changed = false;
+    for (let pos = 0; pos + minBlock * 2 <= value.length && !changed; pos += 1) {
+      const prefix = value.slice(pos, pos + minBlock);
+      if (prefix.trim().length < minBlock) continue;
+      let next = value.indexOf(prefix, pos + minBlock);
+      while (next >= 0 && next - pos <= 4000) {
+        let blockEnd = next;
+        while (blockEnd > pos + minBlock && /\s/.test(value[blockEnd - 1])) blockEnd -= 1;
+        const blockLen = blockEnd - pos;
+        if (blockLen >= minBlock && value.slice(pos, blockEnd) === value.slice(next, next + blockLen)) {
+          value = value.slice(0, next) + value.slice(next + blockLen);
+          changed = true;
+          break;
+        }
+        next = value.indexOf(prefix, next + 1);
+      }
+    }
+    if (!changed) break;
+  }
+  return value;
+}
+
+function serveUserTextForTask(msg) {
+  if (!msg || String(msg.role || '').toLowerCase() !== 'user') return '';
+  const parts = [];
+  if (typeof msg.content === 'string') {
+    const clean = stripClaudeControlBlocks(msg.content).trim();
+    if (clean) parts.push(clean);
+  } else if (Array.isArray(msg.content)) {
+    for (const block of msg.content) {
+      if (!block || typeof block !== 'object') continue;
+      if (block.type === 'text' && typeof block.text === 'string') {
+        const clean = stripClaudeControlBlocks(block.text).trim();
+        if (clean) parts.push(clean);
+      } else if (block.type === 'input_text' && typeof block.text === 'string') {
+        const clean = stripClaudeControlBlocks(block.text).trim();
+        if (clean) parts.push(clean);
+      }
+    }
+  }
+  return parts.join('\n').trim();
+}
+
+/** Build the protected user-task anchor, including prior task + latest continuation. */
+function buildPinnedTaskBlock(messages, maxChars) {
+  const texts = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    const text = serveUserTextForTask(messages[i]);
+    if (text) texts.push({ index: i, text });
+  }
+  if (!texts.length) return { text: '', trimmed: false, chars: 0 };
+  const latest = texts[texts.length - 1];
+  const prior = texts.length >= 2 ? texts[texts.length - 2] : null;
+  const continuation = isServeContinuationText(latest.text);
+  const task = continuation && prior ? prior.text : latest.text;
+  const continuationLine = continuation ? latest.text : '';
+  const raw = continuationLine
+    ? `Active User Task (pinned — always in force):\nUser:\n${task}\n\nLatest continuation:\nUser:\n${continuationLine}`
+    : `Active User Task (pinned — always in force):\nUser:\n${task}`;
+  const fitted = truncateHeadTail(raw, maxChars, 'middle of prompt');
+  return { text: fitted.text, trimmed: fitted.truncated, chars: fitted.text.length, omitted: fitted.omitted };
 }
 
 /** Remove Claude Code local-command wrappers while preserving prompt-bearing /command args. */
@@ -3401,37 +3503,62 @@ function serveEnabledTools(body) {
   }));
 }
 
-/** JSON description of available tools, shrinking descriptions/schemas to fit the budget. */
+/** Compact a JSON schema property to its type/required information only. */
+function compactToolType(schema) {
+  if (!schema || typeof schema !== 'object') return 'any';
+  if (Array.isArray(schema.type)) return schema.type.join('|');
+  if (typeof schema.type === 'string' && schema.type) return schema.type;
+  if (Array.isArray(schema.anyOf)) {
+    return schema.anyOf.map((part) => compactToolType(part)).filter(Boolean).join('|') || 'any';
+  }
+  if (Array.isArray(schema.oneOf)) {
+    return schema.oneOf.map((part) => compactToolType(part)).filter(Boolean).join('|') || 'any';
+  }
+  if (schema.properties && typeof schema.properties === 'object') return 'object';
+  if (schema.items) return `array<${compactToolType(schema.items)}>`;
+  return 'any';
+}
+
+/** One compact deterministic tool entry: exact name, short description, parameter names/types. */
+function compactServeTool(tool, descriptionLimit) {
+  const schema = tool?.input_schema && typeof tool.input_schema === 'object' ? tool.input_schema : {};
+  const required = new Set(Array.isArray(schema.required) ? schema.required.filter((v) => typeof v === 'string') : []);
+  const props = schema.properties && typeof schema.properties === 'object' ? schema.properties : {};
+  const params = {};
+  for (const [name, prop] of Object.entries(props)) {
+    if (!name || params[name]) continue;
+    const entry = { type: compactToolType(prop) };
+    if (required.has(name)) entry.required = true;
+    if (prop && Array.isArray(prop.enum) && prop.enum.length <= 8) {
+      entry.enum = prop.enum.slice(0, 8).map((v) => String(v).slice(0, 40));
+    }
+    params[name] = entry;
+  }
+  const description = String(tool?.description || '').replace(/\s+/g, ' ').trim();
+  const entry = { name: tool.name };
+  if (descriptionLimit > 0 && description) {
+    entry.description = description.length > descriptionLimit ? `${description.slice(0, descriptionLimit)}…` : description;
+  }
+  if (Object.keys(params).length) entry.params = params;
+  return entry;
+}
+
+/** Compact deterministic tool schema JSON for the prompt-tag fallback lane. */
 function serializeServeToolsForPrompt(tools, maxChars) {
   const fits = (value) => value.length <= maxChars;
-  for (const descriptionLimit of [600, 240, 100, 0]) {
-    const listed = tools.map((t) => {
-      const entry = { name: t.name };
-      if (descriptionLimit > 0 && t.description) {
-        entry.description =
-          t.description.length > descriptionLimit
-            ? `${t.description.slice(0, descriptionLimit)}…`
-            : t.description;
-      }
-      entry.input_schema = t.input_schema;
-      return entry;
-    });
-    const text = JSON.stringify(listed);
+  for (const descriptionLimit of [180, 80, 0]) {
+    const text = JSON.stringify(tools.map((tool) => compactServeTool(tool, descriptionLimit)));
     if (fits(text)) return text;
   }
-  const minimalSchemas = JSON.stringify(tools.map((t) => ({ name: t.name, input_schema: t.input_schema })));
-  if (fits(minimalSchemas)) return minimalSchemas;
-  const objectSchemas = JSON.stringify(
-    tools.map((t) => ({ name: t.name, input_schema: { type: 'object', properties: {} } })),
-  );
-  if (fits(objectSchemas)) return objectSchemas;
-  const namesOnly = JSON.stringify(tools.map((t) => t.name));
+  const paramsOnly = JSON.stringify(tools.map((tool) => compactServeTool(tool, 0)));
+  if (fits(paramsOnly)) return paramsOnly;
+  const namesOnly = JSON.stringify(tools.map((tool) => tool.name));
   if (fits(namesOnly)) return namesOnly;
   const kept = [];
-  for (const t of tools) {
-    const next = JSON.stringify([...kept, t.name]);
+  for (const tool of tools) {
+    const next = JSON.stringify([...kept, tool.name]);
     if (!fits(next)) break;
-    kept.push(t.name);
+    kept.push(tool.name);
   }
   return JSON.stringify(kept);
 }
@@ -3596,9 +3723,12 @@ function foldInlineSystemMessagesForServe(messages) {
 }
 
 /** Serialize one Anthropic message into one transcript entry. */
-function serveTranscriptEntry(msg) {
+function serveTranscriptEntry(msg, options = {}) {
   const rawRole = String(msg?.role || 'user').toLowerCase();
   const role = rawRole === 'assistant' ? 'assistant' : rawRole === 'user' ? 'user' : 'system';
+  const toolResultCap = Number.isFinite(options.toolResultMaxChars) && options.toolResultMaxChars > 0
+    ? options.toolResultMaxChars
+    : DEFAULT_SERVE_TOOL_RESULT_MAX_CHARS;
   const parts = [];
   const addText = (raw) => {
     const text = role === 'user' ? stripClaudeControlBlocks(raw) : String(raw || '').trim();
@@ -3627,7 +3757,8 @@ function serveTranscriptEntry(msg) {
         const id = typeof block.tool_use_id === 'string' && block.tool_use_id ? ` (${block.tool_use_id})` : '';
         const error = block.is_error ? ' error' : '';
         const result = serveToolResultText(block.content).trim();
-        parts.push(`[Tool result${id}${error}]\n${result || '(empty)'}`);
+        const capped = truncateHeadTail(result || '(empty)', toolResultCap, 'tool output');
+        parts.push(`[Tool result${id}${error}]\n${capped.text}`);
       }
     }
   }
@@ -3645,20 +3776,24 @@ function fitServePromptDetailed(header, entries, maxChars) {
     const single = cleanEntries[0];
     const clipped = single.length > maxChars;
     return {
-      prompt: clipped ? single.slice(0, maxChars) : single,
+      prompt: clipped ? truncateHeadTail(single, maxChars, 'message output').text : single,
       newestUserTrimmed: clipped,
       omitted: false,
       headerClipped: false,
+      omittedCount: 0,
+      truncatedEntry: clipped,
     };
   }
   const headerBlock = cleanHeader;
   const headerCost = headerBlock ? headerBlock.length + sep.length : 0;
   if (headerCost >= maxChars) {
     return {
-      prompt: headerBlock.slice(0, maxChars),
+      prompt: truncateHeadTail(headerBlock, maxChars, 'header content').text,
       newestUserTrimmed: cleanEntries.length > 0,
       omitted: cleanEntries.length > 0,
       headerClipped: true,
+      omittedCount: cleanEntries.length,
+      truncatedEntry: false,
     };
   }
   const available = maxChars - headerCost;
@@ -3676,8 +3811,9 @@ function fitServePromptDetailed(header, entries, maxChars) {
     if (!kept.length) {
       const room = Math.max(0, available);
       if (room > 1) {
-        newestUserTrimmed = entry.length > room;
-        kept.unshift(newestUserTrimmed ? `${entry.slice(0, room - 1)}…` : entry);
+        const clipped = truncateHeadTail(entry, room, 'message output');
+        newestUserTrimmed = clipped.truncated;
+        kept.unshift(clipped.text);
       } else {
         newestUserTrimmed = entry.length > 0;
       }
@@ -3685,16 +3821,25 @@ function fitServePromptDetailed(header, entries, maxChars) {
     }
     break;
   }
-  const omitted = kept.length < cleanEntries.length ? '[...earlier conversation omitted to fit the context budget...]' : '';
+  const omittedCount = cleanEntries.length - kept.length;
+  const omitted = omittedCount > 0
+    ? `[...earlier conversation omitted to fit the context budget...]\n[History note: ${omittedCount} older message(s) omitted; follow the active user task above.]`
+    : '';
+  const trailingNote = omittedCount > 0
+    ? '\n\n[History note: older messages omitted to fit budget; the active user task above remains in force.]'
+    : '';
   const body = [omitted, ...kept].filter(Boolean).join(sep);
   let prompt = [headerBlock, body].filter(Boolean).join(sep).trim();
   let headerClipped = false;
-  if (prompt.length > maxChars) {
-    prompt = prompt.slice(0, maxChars);
+  const maxBody = Math.max(0, maxChars - trailingNote.length);
+  if (prompt.length > maxBody) {
+    prompt = prompt.slice(0, maxBody).trimEnd();
     headerClipped = true;
   }
+  prompt += trailingNote;
+  if (prompt.length > maxChars) prompt = prompt.slice(0, maxChars);
   if (!prompt) prompt = 'Please continue.';
-  return { prompt, newestUserTrimmed, omitted: Boolean(omitted), headerClipped };
+  return { prompt, newestUserTrimmed, omitted: omittedCount > 0, headerClipped, omittedCount, truncatedEntry: newestUserTrimmed };
 }
 
 /**
@@ -3712,7 +3857,11 @@ function buildServePrompt(body, options = {}) {
   const messages = foldInlineSystemMessagesForServe(Array.isArray(body?.messages) ? body.messages : []);
   const systemText = anthropicSystemText(body?.system);
   const tools = serveEnabledTools(body);
-  const entries = messages.map(serveTranscriptEntry).filter(Boolean);
+  const toolResultMaxChars = Math.min(
+    DEFAULT_SERVE_TOOL_RESULT_MAX_CHARS,
+    Math.max(1200, Math.floor(maxChars * 0.24)),
+  );
+  const entries = messages.map((msg) => serveTranscriptEntry(msg, { toolResultMaxChars })).filter(Boolean);
 
   // Simple one-turn, no-system, no-tools request: keep the plain prompt.
   if (!systemText && !tools.length && entries.length <= 1) {
@@ -3723,16 +3872,27 @@ function buildServePrompt(body, options = {}) {
       text: prompt,
       truncated: fitted.omitted || fitted.newestUserTrimmed || fitted.headerClipped,
       newestUserTrimmed: fitted.newestUserTrimmed,
+      diagnostics: {
+        systemChars: 0,
+        toolsChars: 0,
+        taskChars: 0,
+        historyDropped: fitted.omittedCount || 0,
+        toolResultsTruncated: 0,
+        totalChars: prompt.length,
+        maxChars,
+        useBridge: Boolean(options && options.useNativeToolBridge),
+      },
     };
   }
 
   const useNativeToolBridge = Boolean(options && options.useNativeToolBridge);
-  const systemCap = Math.min(12000, Math.max(256, Math.floor(maxChars * 0.2)));
-  const toolsCap = Math.min(36000, Math.max(512, Math.floor(maxChars * 0.55)));
+  const systemTextTrimmed = systemText ? truncateMiddle(systemText, MAX_SERVE_SYSTEM_SECTION_CHARS) : '';
+  const taskCap = Math.min(20000, Math.max(1200, Math.floor(maxChars * 0.35)));
+  const pinned = buildPinnedTaskBlock(messages, taskCap);
   const buildHeader = (sysCap, toolCap) => {
-    const headerParts = [SERVE_BRIDGE_PROMPT];
+    const headerParts = [serveBridgePrompt()];
     if (systemText) {
-      headerParts.push(`## System instructions (from Claude Code)\n${truncateMiddle(systemText, sysCap)}`);
+      headerParts.push(`## System instructions (from Claude Code)\n${truncateMiddle(systemTextTrimmed, sysCap)}`);
     }
     if (tools.length) {
       headerParts.push(
@@ -3746,17 +3906,30 @@ function buildServePrompt(body, options = {}) {
     const historyLabel = '## Conversation history';
     return `${headerParts.join('\n\n')}\n\n${historyLabel}`;
   };
-  let fitted = fitServePromptDetailed(buildHeader(systemCap, toolsCap), entries, maxChars);
+  const initialSystemCap = Math.min(MAX_SERVE_SYSTEM_SECTION_CHARS, Math.max(256, Math.floor(maxChars * 0.16)));
+  const initialToolsCap = Math.min(MAX_SERVE_TOOL_SECTION_CHARS, Math.max(512, Math.floor(maxChars * 0.20)));
+  let sysCap = initialSystemCap;
+  let toolsCap = initialToolsCap;
+  let header = buildHeader(sysCap, toolsCap);
+  let taskBlock = pinned.text;
+  const reserveWithTask = () => (header ? header.length : 0) + (taskBlock ? taskBlock.length + 2 : 0);
+  for (const [nextSys, nextTools] of [[sysCap, Math.min(toolsCap, 4000)], [Math.min(sysCap, 4000), 2000], [1024, 512]]) {
+    if (reserveWithTask() <= maxChars - 256) break;
+    sysCap = nextSys;
+    toolsCap = nextTools;
+    header = buildHeader(sysCap, toolsCap);
+  }
+  if (reserveWithTask() > maxChars - 256) {
+    const availableForTask = Math.max(0, maxChars - header.length - 256);
+    taskBlock = truncateHeadTail(taskBlock, availableForTask, 'middle of prompt').text;
+  }
+  const compositeHeader = [header, taskBlock].filter(Boolean).join('\n\n');
+  let fitted = fitServePromptDetailed(compositeHeader, entries, maxChars);
   if (fitted.newestUserTrimmed) {
-    // The newest user turn alone exceeds the remaining budget: compress
-    // low-priority tool/system headers before slicing the user instruction.
-    const reducedCaps = [
-      [systemCap, Math.min(toolsCap, 4000)],
-      [Math.min(systemCap, 4000), 2000],
-      [1024, 512],
-    ];
-    for (const [sysCap, toolCap] of reducedCaps) {
-      const candidate = fitServePromptDetailed(buildHeader(sysCap, toolCap), entries, maxChars);
+    for (const [nextSys, nextTools] of [[sysCap, Math.min(toolsCap, 4000)], [Math.min(sysCap, 4000), 2000], [1024, 512]]) {
+      if (nextSys === sysCap && nextTools === toolsCap) continue;
+      const candidateHeader = [buildHeader(nextSys, nextTools), taskBlock].filter(Boolean).join('\n\n');
+      const candidate = fitServePromptDetailed(candidateHeader, entries, maxChars);
       if (!candidate.newestUserTrimmed) {
         fitted = candidate;
         break;
@@ -3765,10 +3938,27 @@ function buildServePrompt(body, options = {}) {
     }
   }
   const prompt = fitted.prompt.trim() || 'Please continue.';
+  const toolResultsTruncated = messages.reduce((count, msg) => {
+    if (!Array.isArray(msg?.content)) return count;
+    return count + msg.content.filter((block) => block?.type === 'tool_result'
+      && serveToolResultText(block.content).trim().length > toolResultMaxChars).length;
+  }, 0);
+  const diagnostics = {
+    systemChars: systemTextTrimmed.length,
+    toolsChars: header.includes('Available tools (JSON):') ? toolsCap : 0,
+    taskChars: taskBlock.length,
+    historyDropped: fitted.omittedCount || 0,
+    toolResultsTruncated,
+    totalChars: prompt.length,
+    maxChars,
+    useBridge: useNativeToolBridge,
+    taskTrimmed: Boolean(pinned.trimmed),
+  };
   return {
     text: prompt,
-    truncated: fitted.omitted || fitted.newestUserTrimmed || fitted.headerClipped,
+    truncated: fitted.omitted || fitted.newestUserTrimmed || fitted.headerClipped || pinned.trimmed,
     newestUserTrimmed: fitted.newestUserTrimmed,
+    diagnostics,
   };
 }
 
@@ -4636,9 +4826,12 @@ export async function serveChat({
     const toolHint = declaredNames
       ? `Use one of the declared Claude Code tools (${declaredNames}) via ${channel}. `
       : `Use the declared Claude Code client tools via ${channel}. `;
+    const skillHint = String(pending.action || '').toLowerCase() === 'skill'
+      ? ' If the Skill tool is not available, use the Read tool on the skill\'s SKILL.md file instead. '
+      : '';
     const feedback =
       `Built-in OpenCode tool "${pending.label}" is disabled in this headless OpenBridge session. ` +
-      `Do not call OpenCode built-in tools and do not retry this tool. ${toolHint}` +
+      `Do not call OpenCode built-in tools and do not retry this tool. ${toolHint}${skillHint}` +
       'If you are in plan mode or no edit/write tool is available, present the plan as text instead of calling a tool.';
     try {
       const replied = await call('POST', `/api/session/${sessionId}/permission/${pending.id}/reply`, {
@@ -4839,6 +5032,14 @@ export async function serveChat({
     });
     const text = builtPrompt.text;
     promptInfo = { chars: text.length, truncated: builtPrompt.truncated, newestUserTrimmed: builtPrompt.newestUserTrimmed };
+    if (builtPrompt.diagnostics && process.env.OPENBRIDGE_DEBUG_PROMPT === '1') {
+      log(
+        `[openbridge] serve prompt budget ${JSON.stringify({
+          model: modelId,
+          ...builtPrompt.diagnostics,
+        })}`,
+      );
+    }
     const promptId = `msg_${randomUUID().replace(/-/g, '').slice(0, 24)}`;
     const promptTimeoutMs =
       Number.isFinite(enqueueTimeoutMs) && enqueueTimeoutMs > 0 ? enqueueTimeoutMs : requestTimeoutMs;
@@ -4884,10 +5085,12 @@ export async function serveChat({
     // Reasoning/thinking parts are progress too: a model can spend minutes
     // inside `opencode serve` without appending visible text.
     const rawAssistantReasoning = (item) =>
-      serveMessageParts(item)
-        .filter((part) => part && (part.type === 'reasoning' || part.type === 'thinking'))
-        .map((part) => (typeof part.text === 'string' ? part.text : typeof part.reasoning === 'string' ? part.reasoning : ''))
-        .join('');
+      dedupeAdjacentReasoning(
+        serveMessageParts(item)
+          .filter((part) => part && (part.type === 'reasoning' || part.type === 'thinking'))
+          .map((part) => (typeof part.text === 'string' ? part.text : typeof part.reasoning === 'string' ? part.reasoning : ''))
+          .join(''),
+      );
     const serveToolPartInfo = (part, index) => {
       if (!servePartIsTool(part)) return null;
       const stateObj = part.state && typeof part.state === 'object' ? part.state : null;
@@ -4908,6 +5111,132 @@ export async function serveChat({
         : '';
       return { id: String(id), name, state: String(state || ''), input, timeToken };
     };
+    /** Translate a structured OpenCode built-in tool request into a declared Claude Code tool call. */
+    const translatePermissionToolCall = (ordered, pending) => {
+      const action = String(pending.action || '').toLowerCase();
+      const targetName = {
+        write: 'Write',
+        edit: 'Edit',
+        read: 'Read',
+        shell: 'Bash',
+        bash: 'Bash',
+        glob: 'Glob',
+        grep: 'Grep',
+        webfetch: 'WebFetch',
+        websearch: 'WebSearch',
+        skill: 'Skill',
+      }[action];
+      if (!targetName) return null;
+      const declared = clientTools.find((tool) =>
+        tool && typeof tool.name === 'string' && tool.name.toLowerCase() === targetName.toLowerCase());
+      if (!declared) return null;
+      let sourceInput = null;
+      for (let i = ordered.length - 1; i >= 0 && !sourceInput; i -= 1) {
+        const item = ordered[i];
+        if (serveMessageKind(item) !== 'assistant') continue;
+        const parts = serveMessageParts(item);
+        for (let j = parts.length - 1; j >= 0; j -= 1) {
+          const info = serveToolPartInfo(parts[j], j);
+          if (!info || String(info.name).toLowerCase() !== action) continue;
+          if (info.input && typeof info.input === 'object' && !Array.isArray(info.input)) {
+            sourceInput = info.input;
+            break;
+          }
+          if (typeof info.input === 'string' && info.input.trim()) {
+            try {
+              const parsed = JSON.parse(info.input);
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                sourceInput = parsed;
+                break;
+              }
+            } catch { /* invalid structured input */ }
+          }
+        }
+      }
+      if (!sourceInput) return null;
+      const pick = (...keys) => {
+        for (const key of keys) if (sourceInput[key] !== undefined) return sourceInput[key];
+        return undefined;
+      };
+      const input = (() => {
+        if (targetName === 'Write') {
+          const file_path = pick('file_path', 'filePath', 'path');
+          const content = pick('content');
+          if (typeof file_path !== 'string' || !file_path || typeof content !== 'string') return null;
+          return { file_path, content };
+        }
+        if (targetName === 'Edit') {
+          const file_path = pick('file_path', 'filePath', 'path');
+          const old_string = pick('old_string', 'oldString');
+          const new_string = pick('new_string', 'newString');
+          if (typeof file_path !== 'string' || !file_path || typeof old_string !== 'string' || typeof new_string !== 'string') return null;
+          const out = { file_path, old_string, new_string };
+          const replace_all = pick('replace_all', 'replaceAll');
+          if (typeof replace_all === 'boolean') out.replace_all = replace_all;
+          return out;
+        }
+        if (targetName === 'Read') {
+          const file_path = pick('file_path', 'filePath', 'path');
+          if (typeof file_path !== 'string' || !file_path) return null;
+          const out = { file_path };
+          const offset = pick('offset');
+          const limit = pick('limit');
+          if (Number.isFinite(Number(offset))) out.offset = Number(offset);
+          if (Number.isFinite(Number(limit))) out.limit = Number(limit);
+          return out;
+        }
+        if (targetName === 'Bash') {
+          const command = pick('command');
+          if (typeof command !== 'string' || !command) return null;
+          const out = { command };
+          const description = pick('description');
+          if (typeof description === 'string' && description) out.description = description;
+          return out;
+        }
+        if (targetName === 'Glob') {
+          const pattern = pick('pattern');
+          if (typeof pattern !== 'string' || !pattern) return null;
+          const out = { pattern };
+          const path = pick('path');
+          if (typeof path === 'string' && path) out.path = path;
+          return out;
+        }
+        if (targetName === 'Grep') {
+          const pattern = pick('pattern');
+          if (typeof pattern !== 'string' || !pattern) return null;
+          const out = { pattern };
+          const path = pick('path');
+          if (typeof path === 'string' && path) out.path = path;
+          const glob = pick('glob');
+          if (typeof glob === 'string' && glob) out.glob = glob;
+          return out;
+        }
+        if (targetName === 'WebFetch') {
+          const url = pick('url');
+          if (typeof url !== 'string' || !url) return null;
+          return { url, prompt: typeof pick('prompt') === 'string' ? pick('prompt') : 'Fetch this URL' };
+        }
+        if (targetName === 'WebSearch') {
+          const query = pick('query');
+          return typeof query === 'string' && query ? { query } : null;
+        }
+        if (targetName === 'Skill') {
+          const skill = pick('skill', 'name', 'skill_name');
+          if (typeof skill !== 'string' || !skill.trim()) return null;
+          const out = { skill: skill.trim() };
+          const args = pick('args');
+          if (typeof args === 'string' && args) out.args = args;
+          return out;
+        }
+        return null;
+      })();
+      if (!input) return null;
+      return {
+        id: `toolu_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
+        name: declared.name,
+        input,
+      };
+    };
     let streamKey = null;
     let textEmitted = 0;
     let textForwarded = 0;
@@ -4927,7 +5256,7 @@ export async function serveChat({
         return false;
       }
     };
-    const emitProgress = (ordered) => {
+    const emitProgress = (ordered, pending = null) => {
       if (typeof onText !== 'function' && typeof onProgress !== 'function') return;
       const assistants = ordered.filter((item) => serveMessageKind(item) === 'assistant');
       if (!assistants.length) return;
@@ -4955,6 +5284,14 @@ export async function serveChat({
         if (info.name.startsWith(`${SERVE_BRIDGE_SERVER_NAME}_`)) return;
         const partKey = `${info.id}:${info.state}`;
         if (emittedToolParts.has(partKey)) return;
+        const pendingAction = pending ? String(pending.action || '').toLowerCase() : '';
+        if (pendingAction && String(info.state).toLowerCase() === 'error' && String(info.name).toLowerCase() === pendingAction) {
+          // This built-in call was intentionally rejected and is being
+          // intercepted/translated (or cleanly steering the model); do not
+          // show a misleading error step for the intercepted call.
+          emittedToolParts.add(partKey);
+          return;
+        }
         if (notify({ type: 'tool', name: info.name, state: info.state, input: info.input })) {
           emittedToolParts.add(partKey);
         }
@@ -5209,7 +5546,8 @@ export async function serveChat({
       // decision below reads the normalized list.
       const ordered = orderServeMessages(items);
       noteInternalToolSteps(ordered);
-      emitProgress(ordered);
+      const pendingPermissionNow = await pendingPermission(sessionId);
+      emitProgress(ordered, pendingPermissionNow);
       updateProgress(ordered);
       const textOut = latestAssistantText(ordered);
       if (textOut) lastText = textOut;
@@ -5260,13 +5598,29 @@ export async function serveChat({
 
       // Surface a pending permission before terminal/empty evaluation so it
       // becomes a clear rejection error rather than SERVE_EMPTY_ANSWER.
-      const pending = await pendingPermission(sessionId);
+      const pending = pendingPermissionNow;
       if (pending) {
         await replyPermission(sessionId, pending);
-        // With the structured tool bridge active, a built-in OpenCode tool
-        // (or another MCP server's tool) only reaches a permission prompt;
-        // rejecting it is not fatal — the model gets a denied result and can
-        // continue with the OpenBridge bridge tools that Claude Code runs.
+        // The built-in tool was rejected above and will never execute in
+        // OpenCode. If its structured input is complete and the matching
+        // Claude Code tool is declared, hand the call to Claude Code instead
+        // of failing the turn or asking the model to hand-escape large files
+        // through prompt tags.
+        const translatedCall = translatePermissionToolCall(ordered, pending);
+        if (translatedCall) {
+          log(
+            `[openbridge] auto-rejected built-in ${pending.label} and translated it to Claude Code ${translatedCall.name}`,
+          );
+          return finalAnswer({
+            text: lastText || '',
+            modelId: modelIdFrom(ordered, modelId),
+            sessionId,
+            toolCalls: [translatedCall],
+            finishReason: 'tool_calls',
+          });
+        }
+        // Without a safe translation, keep the rejection non-fatal so the
+        // model can continue with the OpenBridge tools Claude Code runs.
         bridgePermissionRejects += 1;
         const permissionKey = `${pending.action || ''}\u0000${pending.resource || ''}`;
         if (permissionKey === lastPermissionKey) identicalPermissionRejects += 1;
