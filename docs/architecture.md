@@ -73,6 +73,10 @@ and no API keys are copied or rewritten.
    result is cached for 5 minutes (`--refresh` bypasses it). If the service is
    unavailable or `OPENBRIDGE_LIVE_CATALOG=0` is set, fall back with a warning
    to `opencode models` + provider `/models` + cache.
+   If `opencode models` writes more than 1 MiB to stdout, discovery falls
+   back rather than using a partial catalog. Child stderr diagnostics keep
+   the last 4096 characters. While waiting for `opencode serve`, each pipe
+   retains only a 4096-character window plus the readiness values.
 4. **Resolve launch routes.** `--model` / `-m` and `--haiku-model` each take
    precedence over their respective environment variables. Each explicit
    choice, including an alias, must resolve to a routable chat model in the
