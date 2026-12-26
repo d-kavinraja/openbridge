@@ -749,8 +749,8 @@ function findSecretDeep(value, depth = 0) {
 
 /**
  * Extract the OpenCode/Zen bearer credential.
- * Priority: env keys > OPENCODE_AUTH_CONTENT blob > auth.json ("opencode"/"zen"
- * provider first, then anything with a usable secret). Supports current
+ * Priority: env keys > OPENCODE_AUTH_CONTENT blob > auth.json. Only OpenCode's
+ * own entries count, never another provider's key. Supports current
  * ({type:"api",key} / {type:"oauth",access,...}) and legacy nested
  * ({tokens:{default:{access_token}}}) auth.json shapes.
  */
@@ -772,14 +772,7 @@ export function extractZenToken(auth, env = process.env) {
   }
 
   if (!auth || typeof auth !== 'object') return null;
-  const keys = Object.keys(auth);
-  const preferred = ['opencode', 'zen', 'opencode-zen', 'opencode-go'];
-  const ordered = [
-    ...preferred.filter((p) => keys.includes(p)),
-    ...keys.filter((k) => !preferred.includes(k)),
-  ];
-
-  for (const providerId of ordered) {
+  for (const providerId of ['opencode', 'zen', 'opencode-zen', 'opencode-go']) {
     const entry = auth[providerId];
     if (!entry || typeof entry !== 'object') continue;
     const token = pickSecret(entry) || findSecretDeep(entry);
@@ -1998,7 +1991,8 @@ export function selectOpencodeCredential({ pid, discovery, serviceCredentials = 
  * Step 2: every provider that is connected — active auth credentials, provider
  * env vars, custom providers from opencode.json, and providers exposed by the
  * live OpenCode service catalog. Each entry carries its token, base URL,
- * protocol and a `routable` flag.
+ * protocol and a `routable` flag. For `opencode`, a credential from the
+ * environment wins over a stored one, in the same order as extractZenToken.
  */
 export function listConnectedProviders({ discovery, env = process.env } = {}) {
   const auth = (discovery && discovery.auth) || {};
@@ -2065,6 +2059,9 @@ export function listConnectedProviders({ discovery, env = process.env } = {}) {
     });
   };
 
+  const zen = extractZenToken(auth, env);
+  if (zen?.source) add('opencode', { token: zen.token, source: zen.source, tokenSource: zen.source });
+
   // 1) active auth/DB/service credentials with a usable secret
   for (const pid of Object.keys(auth)) {
     const token = pickSecret(auth[pid]) || findSecretDeep(auth[pid]);
@@ -2110,10 +2107,7 @@ export function listConnectedProviders({ discovery, env = process.env } = {}) {
   }
 
   // 4) Zen credential (env blobs included) always counts as 'opencode'
-  if (!byId.has('opencode')) {
-    const zen = extractZenToken(auth, env);
-    if (zen) add('opencode', { token: zen.token, source: zen.source || 'auth.json', tokenSource: zen.source || 'auth.json' });
-  }
+  if (zen) add('opencode', { token: zen.token, source: zen.source || 'auth.json', tokenSource: zen.source || 'auth.json' });
 
   // 5) opencode-go is advertised ONLY when the live /api/model catalog proves
   // the workspace is entitled to it. Never resurrect it from stale cache.
@@ -2604,8 +2598,11 @@ export function modelsFromProviderConfig(config = {}, pid) {
  * Credential for one provider. OpenCode Go and Zen share workspace API keys,
  * so a Go route falls back to the `opencode`/`zen` key in auth.json and to the
  * OPENCODE_GO_API_KEY / OPENCODE_API_KEY / OPENCODE_ZEN_API_KEY env vars.
+ * Zen itself follows extractZenToken, so its env vars win over auth.json.
  */
 export function resolveProviderCredential({ pid, auth = {}, env = process.env, cacheEntry = null } = {}) {
+  const zen = pid === 'opencode' ? extractZenToken(auth, env) : null;
+  if (zen) return { token: zen.token, tokenSource: zen.source || 'auth.json', source: zen.source || 'auth.json' };
   const fromAuth = pickSecret(auth[pid]) || findSecretDeep(auth[pid]);
   if (fromAuth) return { token: fromAuth, tokenSource: 'auth.json', source: 'auth.json' };
   const fromEnv = firstEnv(env, envKeyNamesFor(pid, cacheEntry));

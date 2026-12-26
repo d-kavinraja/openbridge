@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { listConnectedProviders, providerConnection } from '../src/opencode.js';
+import { extractZenToken, listConnectedProviders, providerConnection, resolveUpstream } from '../src/opencode.js';
 
 const makeLiveCatalog = (providers) => {
   const providerById = {};
@@ -111,4 +111,69 @@ test('listConnectedProviders does not let a built-in-named custom entry override
   };
   const providers = listConnectedProviders({ discovery, env: {} });
   assert.equal(providers.find((p) => p.id === 'openai'), undefined);
+});
+
+test('another provider\'s key is never used as the Zen credential', () => {
+  const auth = {
+    openrouter: { type: 'api', key: 'sk-or-only-123456' },
+    'https://corp.example': { type: 'wellknown', key: 'CORP_TOKEN', token: 'corp-token-123456' },
+  };
+  const blob = { OPENCODE_AUTH_CONTENT: JSON.stringify(auth) };
+
+  assert.equal(extractZenToken(auth, {}), null);
+  assert.equal(extractZenToken({}, blob), null);
+  assert.equal(extractZenToken({ opencode: { type: 'api', key: 'oc_sk_disk_123456' } }, blob).token, 'oc_sk_disk_123456');
+  for (const id of ['opencode', 'zen', 'opencode-zen', 'opencode-go']) {
+    const found = extractZenToken({ ...auth, [id]: { type: 'api', key: 'oc_sk_owned_123456' } }, {});
+    assert.equal(found.token, 'oc_sk_owned_123456', id);
+    assert.equal(found.provider, id);
+  }
+
+  for (const env of [{}, blob]) {
+    const ids = listConnectedProviders({ discovery: { auth, config: {}, modelsCache: {} }, env }).map((p) => p.id);
+    assert.deepEqual(ids, Object.keys(auth));
+  }
+});
+
+test('a Zen credential from the environment overrides a stale stored one in the list and in resolveUpstream', async () => {
+  const discovery = {
+    auth: { opencode: { type: 'api', key: 'oc_sk_stale_123456' } },
+    authSources: { opencode: 'db' },
+    config: {},
+    modelsCache: { opencode: { env: ['OPENCODE_API_KEY'], models: { 'big-pickle': { id: 'big-pickle', tool_call: true } } } },
+  };
+  const resolved = async (env) => {
+    const listed = listConnectedProviders({ discovery, env }).filter((p) => p.id === 'opencode');
+    assert.equal(listed.length, 1);
+    const upstreams = await Promise.all([undefined, 'opencode'].map((providerOverride) =>
+      resolveUpstream({ discovery, env, providerOverride, modelOverride: 'big-pickle' })));
+    return [extractZenToken(discovery.auth, env), ...listed, ...upstreams].map((r) => r.token);
+  };
+
+  const env = {
+    OPENCODE_AUTH_CONTENT: JSON.stringify({ opencode: { type: 'api', key: 'oc_sk_blob_123456' } }),
+  };
+  assert.deepEqual(await resolved({}), Array(4).fill('oc_sk_stale_123456'));
+  assert.deepEqual(await resolved(env), Array(4).fill('oc_sk_blob_123456'));
+  for (const name of ['OPENCODE_API_KEY', 'OPENCODE_ZEN_API_KEY', 'OPENBRIDGE_ZEN_API_KEY']) {
+    env[name] = `key-from-${name}`;
+    assert.deepEqual(await resolved(env), Array(4).fill(env[name]), name);
+  }
+
+  assert.equal(listConnectedProviders({ discovery, env: {} })[0].tokenSource, 'db');
+  assert.equal(listConnectedProviders({ discovery, env })[0].tokenSource, 'env:OPENBRIDGE_ZEN_API_KEY');
+  assert.deepEqual(listConnectedProviders({ discovery: { ...discovery, config: { disabled_providers: ['opencode'] } }, env }), []);
+});
+
+test('a key stored under another OpenCode entry still lists opencode, and a live catalog lists it without a key', () => {
+  const zen = (discovery) => listConnectedProviders({ discovery: { config: {}, modelsCache: {}, ...discovery }, env: {} }).find((p) => p.id === 'opencode');
+
+  for (const id of ['zen', 'opencode-zen', 'opencode-go']) {
+    assert.equal(zen({ auth: { [id]: { type: 'api', key: 'oc_sk_owned_123456' } } })?.token, 'oc_sk_owned_123456', id);
+  }
+
+  const liveCatalog = makeLiveCatalog([{ id: 'opencode', integrationID: 'opencode', models: [{ modelId: 'big-pickle', name: 'Big Pickle' }] }]);
+  const keyless = zen({ auth: { openrouter: { type: 'api', key: 'sk-or-only-123456' } }, liveCatalog });
+  assert.equal(keyless.token, '');
+  assert.equal(keyless.routable, true);
 });
