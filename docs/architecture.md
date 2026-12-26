@@ -102,7 +102,12 @@ and no API keys are copied or rewritten.
    warnings are emitted as startup notes). An explicit primary selection sets
    `ANTHROPIC_MODEL` and supplies `--model` unless Claude's own arguments already
    specify one. An explicit Haiku selection sets the child's background model
-   even when restoring a session.
+   even when restoring a session. The child inherits your environment except for
+   the provider credentials in `UPSTREAM_CREDENTIAL_ENV` (`src/runner.js`: the
+   Zen/OpenCode keys and inline blobs, and the keys of the built-in providers)
+   and the `NODE_OPTIONS` flags that load code (`--require`, `--import`,
+   `--loader`, `--snapshot-blob`). Proxy, certificate, AWS, Vertex and tool
+   variables such as `GITHUB_TOKEN` are kept.
 7. **Cleanup.** When `claude` exits, close the proxy and any `opencode serve`
    child, restore terminal state, and exit with the child's code.
 

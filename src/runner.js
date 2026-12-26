@@ -412,7 +412,8 @@ export function readClaudeUserModel({ env = process.env, homedir = osHomedir() }
 export function detectClaudeVersion({ execPath, env = process.env, platform = process.platform } = {}) {
   if (!execPath) return null;
   try {
-    const res = spawnSyncSafe(execPath, ['--version'], { encoding: 'utf8', timeout: 5000, env, windowsHide: true }, { platform, env });
+    const childEnv = scrubInheritedEnv(env);
+    const res = spawnSyncSafe(execPath, ['--version'], { encoding: 'utf8', timeout: 5000, env: childEnv, windowsHide: true }, { platform, env: childEnv });
     const text = `${res.stdout || ''}${res.stderr || ''}`;
     const match = text.match(/(\d+)\.(\d+)\.(\d+)/);
     return match ? `${match[1]}.${match[2]}.${match[3]}` : null;
@@ -814,6 +815,62 @@ export function contextWindowCompatibilityWarning({
   return `context window for ${label} is ${Math.floor(ctx)} tokens, not larger than Claude Code's ~${reserveLabel}-token auto-compaction reserve; Claude Code may reject prompts locally as "Context limit reached" before OpenBridge receives them. Start a new session on a model with a larger context window (or pass -m <provider>/<model>).`;
 }
 
+const UPSTREAM_CREDENTIAL_ENV = new Set([
+  // Precedence guard: ANTHROPIC_API_KEY would outrank AUTH_TOKEN in some
+  // Claude Code versions and send the wrong credential to our proxy.
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'OPENBRIDGE_ZEN_API_KEY',
+  'OPENCODE_ZEN_API_KEY',
+  'OPENCODE_API_KEY',
+  'OPENCODE_GO_API_KEY',
+  'OPENCODE_AUTH_CONTENT',
+  'OPENCODE_CONFIG_CONTENT',
+  'OPENROUTER_API_KEY',
+  'NVIDIA_API_KEY',
+  'OPENAI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_GENERATIVE_AI_API_KEY',
+  'GEMINI_API_KEY',
+  'GROQ_API_KEY',
+  'MISTRAL_API_KEY',
+  'XAI_API_KEY',
+  'PERPLEXITY_API_KEY',
+  'TOGETHER_API_KEY',
+  'DEEPSEEK_API_KEY',
+]);
+
+const CODE_LOADING_NODE_FLAGS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '--snapshot-blob']);
+
+const unquoteNodeOption = (token) =>
+  token.replace(/"((?:\\[\s\S]|[^"\\])*)"?/g, (_, quoted) => quoted.replace(/\\([\s\S])/g, '$1'));
+
+function filterNodeOptions(value) {
+  const kept = [];
+  let dropValue = false;
+  for (const token of String(value || '').match(/(?:"(?:\\[\s\S]|[^"\\])*"?|[^\s"])+/g) || []) {
+    const text = unquoteNodeOption(token);
+    if (!text) continue;
+    const isValue = dropValue && !text.startsWith('-');
+    dropValue = false;
+    if (isValue) continue;
+    const flag = text.split('=')[0].replaceAll('_', '-');
+    if (CODE_LOADING_NODE_FLAGS.has(flag)) dropValue = !text.includes('=');
+    else if (!/^--(throw|trace)-deprecation$/.test(flag)) kept.push(token);
+  }
+  return kept.join(' ');
+}
+
+function scrubInheritedEnv(env) {
+  const scrubbed = {};
+  for (const [name, value] of Object.entries({ ...env })) {
+    const key = name.toUpperCase();
+    if (UPSTREAM_CREDENTIAL_ENV.has(key)) continue;
+    scrubbed[name] = key === 'NODE_OPTIONS' ? filterNodeOptions(value) : value;
+  }
+  return scrubbed;
+}
+
 export function buildClaudeEnv({
   env = process.env,
   port,
@@ -825,7 +882,7 @@ export function buildClaudeEnv({
   interactive = false,
   tabToken = null,
 } = {}) {
-  const e = { ...env };
+  const e = scrubInheritedEnv(env);
   e.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}${tabToken ? `/s/${tabToken}` : ''}`;
   e.ANTHROPIC_AUTH_TOKEN = token;
   if (lockModel && model) e.ANTHROPIC_MODEL = model;
@@ -850,19 +907,10 @@ export function buildClaudeEnv({
   e.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = '1';
   // Don't append Anthropic attribution headers to gateway (non-Anthropic) traffic.
   e.CLAUDE_CODE_ATTRIBUTION_HEADER = '0';
-  // Precedence guard: ANTHROPIC_API_KEY would outrank AUTH_TOKEN in some
-  // Claude Code versions and send the wrong credential to our proxy.
-  delete e.ANTHROPIC_API_KEY;
-  delete e.ANTHROPIC_CUSTOM_HEADERS;
   // Keep the child's stderr clean: a DEP0190/DEP0040 warning printed by claude
-  // or one of its dependencies corrupts the TUI. Preserve any user NODE_OPTIONS
-  // but drop flags that would turn a deprecation into a crash/trace, and make
-  // sure --no-deprecation is present.
-  const nodeOptions = String(e.NODE_OPTIONS || '')
-    .split(/\s+/)
-    .filter(Boolean)
-    .filter((f) => !/^--(throw|trace)-deprecation$/.test(f))
-    .join(' ');
+  // or one of its dependencies corrupts the TUI. Preserve the user NODE_OPTIONS
+  // that scrubInheritedEnv kept, and make sure --no-deprecation is present.
+  const nodeOptions = e.NODE_OPTIONS || '';
   if (!/(^|\s)--no-deprecation(\s|$)/.test(nodeOptions)) {
     e.NODE_OPTIONS = nodeOptions ? `--no-deprecation ${nodeOptions}` : '--no-deprecation';
   } else {
