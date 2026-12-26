@@ -116,6 +116,14 @@ Remove-Item "$env:USERPROFILE\.cache\openbridge\state.json"
 
 `XDG_CACHE_HOME` changes the location when set.
 
+## An API key or Node preload is missing inside Claude Code
+
+OpenBridge does not pass the keys of its built-in providers (for example
+`OPENAI_API_KEY` or `OPENROUTER_API_KEY`) to Claude Code, and it removes flags
+such as `--require` and `--import` from `NODE_OPTIONS`. If a command or MCP
+server that Claude Code runs needs one of them, set it under `env` in Claude
+Code's own `~/.claude/settings.json`.
+
 ## `/model` list is empty
 
 Claude Code only discovers gateway models when it is launched **through**
