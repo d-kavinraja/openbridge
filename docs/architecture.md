@@ -61,7 +61,11 @@ and no API keys are copied or rewritten.
    the models cache, and the `claude` executable. Provider env vars (for
    example `OPENROUTER_API_KEY`) count as connected credentials. Active
    credentials from the live service `/api/credential` or OpenCode's SQLite
-   store take priority over stale `auth.json` entries.
+   store take priority over stale `auth.json` entries. For Zen
+   discovery and its `/models` request, `OPENBRIDGE_ZEN_API_KEY`,
+   `OPENCODE_ZEN_API_KEY`, `OPENCODE_API_KEY` and then `OPENCODE_AUTH_CONTENT`
+   override stored credentials, and another provider's key is never used.
+   `opencode serve` still picks its own credential for chat.
 3. **Catalog.** Query the running OpenCode service (`/api/model`,
    `/api/provider`, `/api/credential`) for live names, presence, per-model
    protocol/base URL/headers and enabled state; hide disabled, 0-model and
