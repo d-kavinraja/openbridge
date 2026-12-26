@@ -2432,6 +2432,9 @@ export function parseOpencodeModelsOutput(text, { providerIds } = {}) {
   return out;
 }
 
+const MODEL_OUTPUT_MAX = 1024 * 1024;
+const STARTUP_TAIL_MAX = 4096;
+
 /**
  * Run `opencode models` in the user's working directory so OpenCode resolves
  * its own config, credentials and provider settings. `--refresh` is attempted
@@ -2477,6 +2480,8 @@ export async function runOpencodeModels({
       trackOwnedOpencodeChild(child, platform);
       let stdout = '';
       let stderr = '';
+      let outputBytes = 0;
+      let unsupportedFlag = false;
       let settled = false;
       const done = (value) => {
         if (settled) return;
@@ -2490,23 +2495,36 @@ export async function runOpencodeModels({
       }, ms);
       if (timer.unref) timer.unref();
       child.stdout?.on('data', (d) => {
+        if (settled) return;
+        outputBytes += Buffer.byteLength(d);
+        // A partial catalog would silently hide valid models. Let discovery
+        // fall back to the provider list instead.
+        if (outputBytes > MODEL_OUTPUT_MAX) {
+          stdout = '';
+          done({ ok: false, code: null, stdout, stderr: '', error: 'opencode models output exceeded 1 MiB' });
+          killProcessTree(child, platform);
+          return;
+        }
         stdout += d.toString();
       });
       child.stderr?.on('data', (d) => {
-        stderr += d.toString();
+        if (settled) return;
+        const diagnostic = stderr + d.toString();
+        unsupportedFlag ||= /unrecognized flag|unknown (flag|option)|invalid option/i.test(diagnostic);
+        stderr = diagnostic.slice(-STARTUP_TAIL_MAX);
       });
       child.on('error', (err) => {
         if (settled) return;
         killProcessTree(child, platform);
         done({ ok: false, code: null, stdout, stderr, error: err.message });
       });
-      child.on('close', (code) => done({ ok: code === 0, code, stdout, stderr }));
+      child.on('close', (code) => done({ ok: code === 0, code, stdout, stderr, unsupportedFlag }));
     });
 
   const args = argv || (refresh ? ['models', '--refresh'] : ['models']);
   let res = await exec(args, timeoutMs);
   let note = null;
-  if (!res.ok && !argv && refresh && /unrecognized flag|unknown (flag|option)|invalid option/i.test(res.stderr || '')) {
+  if (!res.ok && !argv && refresh && res.unsupportedFlag) {
     // Older OpenCode builds have no --refresh; its cache is still the truth.
     note = 'opencode models --refresh is not supported by this OpenCode build; using its cached catalog';
     res = await exec(['models'], timeoutMs);
@@ -3045,8 +3063,6 @@ export function resetOpencodeCaches() {
   stateCache.clear();
 }
 
-const SERVER_STDERR_TAIL_MAX = 4096;
-
 /**
  * Start a headless `opencode serve` (once per openbridge session) and resolve
  * with its base URL + password. `close()` kills the whole process tree.
@@ -3096,7 +3112,7 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
     }
     trackOwnedOpencodeChild(child, platform);
 
-    let buffer = '';
+    const tails = { stdout: '', stderr: '' };
     let settled = false;
     let timer = null;
     let onAbort = null;
@@ -3135,7 +3151,7 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
     };
     const appendStderrTail = (text) => {
       if (!text) return;
-      stderrTail = `${stderrTail}${text}`.slice(-SERVER_STDERR_TAIL_MAX);
+      stderrTail = `${stderrTail}${text}`.slice(-STARTUP_TAIL_MAX);
       server.stderrTail = stderrTail;
     };
     const stopReading = () => {
@@ -3148,7 +3164,7 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
       settled = true;
       if (timer) clearTimeout(timer);
       stopReading();
-      buffer = '';
+      tails.stdout = tails.stderr = '';
       reject(err);
     };
     const markExited = (code, signal, detail) => {
@@ -3166,33 +3182,34 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
         }
       }
     };
-    const maybeReady = () => {
+    const maybeReady = (stream, text) => {
       if (settled) return;
-      const urlMatch = buffer.match(/server listening on (http:\/\/\S+)/i);
-      const pwMatch = buffer.match(/server password (\S+)/i);
-      if (!urlMatch || !pwMatch) return;
+      // Scan before trimming: either marker may precede a large burst of logs.
+      // Keep completed tokens across bursts, and split markers on their own pipe.
+      const buffer = tails[stream] + text;
+      tails[stream] = buffer.slice(-STARTUP_TAIL_MAX);
+      const url = buffer.match(/server listening on (http:\/\/\S+)/i)?.[1];
+      const password = buffer.match(/server password (\S+)/i)?.[1];
+      // A token may continue in the next chunk. Discard an oversized value
+      // including any prefix seen on the previous read.
+      if (url) server.url = url.length <= 2048 ? url.replace(/\/+$/, '') : '';
+      if (password) server.password = password.length <= 2048 ? password : '';
+      if (!server.url || !server.password) return;
       settled = true;
       if (timer) clearTimeout(timer);
       if (onAbort && signal?.removeEventListener) signal.removeEventListener('abort', onAbort);
-      buffer = '';
-      server.url = urlMatch[1].replace(/\/+$/, '');
-      server.password = pwMatch[1];
+      tails.stdout = tails.stderr = '';
       // Keep the data listeners attached so the child's logs are drained for
       // the rest of its life; stdout is discarded, stderr keeps a bounded tail.
       resolve(server);
     };
     const onStdout = (chunk) => {
-      const text = chunk.toString();
-      if (settled) return; // drained after readiness, intentionally not retained
-      buffer += text;
-      maybeReady();
+      if (!settled) maybeReady('stdout', chunk.toString());
     };
     const onStderr = (chunk) => {
       const text = chunk.toString();
       appendStderrTail(text);
-      if (settled) return; // drained after readiness into the bounded tail
-      buffer += text;
-      maybeReady();
+      maybeReady('stderr', text);
     };
     child.stdout?.on('data', onStdout);
     child.stderr?.on('data', onStderr);
