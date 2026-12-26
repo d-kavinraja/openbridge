@@ -3222,6 +3222,9 @@ async function attemptRoute({
   };
   if (usesServe) {
     warnAutoModeIfRequested('opencode serve');
+    if (body.output_config?.effort != null || body.thinking?.type || body.thinking?.budget_tokens != null) {
+      opts.warnServeEffortOnce(route, isBackground);
+    }
     const outcome = await handleServeLane({
       res,
       body,
@@ -5124,6 +5127,22 @@ export function startProxy(opts) {
     if (!quietState.on) writeWarn(msg);
   };
 
+  const loggedServeEffort = new Set();
+  const warnedServeEffort = new Set();
+  const warnServeEffortOnce = ({ provider, modelId }, isBackground) => {
+    const key = JSON.stringify([provider, modelId]);
+    const msg = `[openbridge] opencode serve uses the default reasoning settings for ${servedModelId(provider, modelId)}. ` +
+      'OpenBridge does not forward output_config.effort or thinking on this route.';
+    if (!loggedServeEffort.has(key)) {
+      loggedServeEffort.add(key);
+      log(msg);
+    }
+    if (!isBackground && !quietState.on && !warnedServeEffort.has(key)) {
+      warnedServeEffort.add(key);
+      writeWarn(msg);
+    }
+  };
+
   // Routes whose credentials were rejected recently (keyed by provider+model
   // with a TTL) so a transient or model-specific 401/403 does not permanently
   // disable a healthy provider for the lifetime of the proxy.
@@ -5328,6 +5347,7 @@ export function startProxy(opts) {
     effort: opts?.effort || null,
     warnAuthOnce,
     warnAutoModeOnce,
+    warnServeEffortOnce,
     catalog,
     customAliases,
     forceTranslation,

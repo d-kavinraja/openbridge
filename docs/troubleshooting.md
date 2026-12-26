@@ -285,6 +285,9 @@ keyless public lane.
   seconds), `x-should-retry: false`, and a human-readable reset time. Try another
   live free model or a connected provider via `/model`. OpenBridge no longer
   sends deny-all session permissions (which caused a false 429 on free models).
+- **Reasoning settings** — `opencode serve` uses the model's default reasoning
+  settings. Run with `--verbose` to see a warning the first time a
+  request for each model includes an effort level or a thinking setting.
 - **Tool calls** — `opencode serve` models use the structured MCP tool bridge
   (`mcp.servers.openbridge`, merged into `OPENCODE_CONFIG_CONTENT`) when the
   installed OpenCode supports V2 MCP servers and custom agents; Claude Code's
