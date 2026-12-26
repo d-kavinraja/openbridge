@@ -516,7 +516,7 @@ test('anthropicToOpenai: full conversation translation (system, image, tool_use,
   assert.equal(tool.content, '18C and sunny');
 });
 
-test('anthropicToOpenai: model tier mapping and dropped thinking blocks', () => {
+test('anthropicToOpenai: model tier mapping and preserved thinking blocks', () => {
   // haiku-tier request -> haiku model
   const haiku = anthropicToOpenai(fullAnthropicBody({ model: 'claude-haiku-4-5-20251001' }), {
     model: 'zen-main',
@@ -528,21 +528,26 @@ test('anthropicToOpenai: model tier mapping and dropped thinking blocks', () => 
   assert.equal(anthropicToOpenai(fullAnthropicBody({ model: 'claude-opus-4-5' }), { model: 'zen-main', haikuModel: 'zen-haiku' }).model, 'zen-main');
   assert.equal(anthropicToOpenai(fullAnthropicBody({ model: 'claude-sonnet-4-5' }), { model: 'zen-main', haikuModel: 'zen-haiku' }).model, 'zen-main');
 
-  // thinking blocks have no OpenAI-chat representation and are dropped
+  // thinking blocks map to the provider reasoning field instead of vanishing;
+  // redacted_thinking keeps an explicit marker.
   const out = anthropicToOpenai(
     {
       model: 'claude-sonnet-4-5',
       messages: [
         { role: 'assistant', content: [{ type: 'thinking', thinking: 'hmm' }, { type: 'text', text: 'ok' }] },
+        { role: 'assistant', content: [{ type: 'redacted_thinking', data: 'ciphertext' }] },
         { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', is_error: true, content: 'boom' }] },
       ],
     },
     { model: 'zen-main', haikuModel: 'zen-haiku' },
   );
   assert.equal(out.messages[0].content, 'ok');
+  assert.equal(out.messages[0].reasoning_content, 'hmm');
   assert.equal(out.messages[0].tool_calls, undefined);
-  assert.equal(out.messages[1].role, 'tool');
-  assert.equal(out.messages[1].content, 'Error: boom');
+  assert.equal(out.messages[1].role, 'assistant');
+  assert.equal(out.messages[1].reasoning_content, '[redacted_thinking]');
+  assert.equal(out.messages[2].role, 'tool');
+  assert.equal(out.messages[2].content, 'Error: boom');
 });
 
 test('anthropicToOpenai: tool_choice variants, url images, stop slicing, defaults', () => {
@@ -558,7 +563,11 @@ test('anthropicToOpenai: tool_choice variants, url images, stop slicing, default
     );
   assert.equal(mk('auto').tool_choice, 'auto');
   assert.equal(mk('none').tool_choice, 'none');
+  assert.equal(mk({ type: 'none' }).tool_choice, 'none');
+  assert.equal(mk({ type: 'auto' }).tool_choice, 'auto');
+  assert.equal(mk({ type: 'any' }).tool_choice, 'required');
   assert.deepEqual(mk({ type: 'tool', name: 'deploy' }).tool_choice, { type: 'function', function: { name: 'deploy' } });
+  assert.throws(() => mk({ type: 'bogus' }), /unsupported tool_choice/);
   assert.equal(mk(undefined).tool_choice, undefined);
   assert.deepEqual(mk(undefined, ['a', 'b', 'c', 'd', 'e', 'f']).stop, ['a', 'b', 'c', 'd']); // OpenAI caps at 4
 
@@ -626,14 +635,32 @@ test('openaiToAnthropic: content + tool_calls with usage and stop_reason mapping
   assert.deepEqual(m.content[1].input, { q: 'hi' });
 });
 
-test('openaiToAnthropic: finish_reason mapping, reasoning fallback, empty guard', () => {
+test('openaiToAnthropic: finish_reason mapping, reasoning separation, empty guard', () => {
   assert.equal(openaiToAnthropic({ choices: [{ finish_reason: 'length', message: { content: 'x' } }] }, 'm').stop_reason, 'max_tokens');
   assert.equal(openaiToAnthropic({ choices: [{ finish_reason: 'stop', message: { content: 'x' } }] }, 'm').stop_reason, 'end_turn');
   assert.equal(openaiToAnthropic({ choices: [{ finish_reason: 'content_filter', message: { content: 'x' } }] }, 'm').stop_reason, 'refusal');
 
-  // Some free models answer in reasoning_content with empty content.
+  // Reasoning stays a separate thinking block, never visible assistant text.
   const reasoning = openaiToAnthropic({ choices: [{ finish_reason: 'stop', message: { content: '', reasoning_content: 'the answer' } }] }, 'm');
-  assert.equal(reasoning.content[0].text, 'the answer');
+  assert.equal(reasoning.content[0].type, 'thinking');
+  assert.equal(reasoning.content[0].thinking, 'the answer');
+  assert.ok(!reasoning.content.some((block) => block.type === 'text' && block.text === 'the answer'));
+  const mixed = openaiToAnthropic({ choices: [{ finish_reason: 'stop', message: { content: 'visible', reasoning: 'secret thought' } }] }, 'm');
+  assert.equal(mixed.content[0].type, 'thinking');
+  assert.equal(mixed.content[0].thinking, 'secret thought');
+  assert.equal(mixed.content[1].type, 'text');
+  assert.equal(mixed.content[1].text, 'visible');
+
+  // Legacy function_call responses synthesize a tool_use block.
+  const legacy = openaiToAnthropic(
+    { choices: [{ finish_reason: 'function_call', message: { content: '', function_call: { name: 'lookup', arguments: '{"q":"x"}' } } }] },
+    'm',
+  );
+  assert.equal(legacy.stop_reason, 'tool_use');
+  assert.equal(legacy.content.length, 1);
+  assert.equal(legacy.content[0].type, 'tool_use');
+  assert.equal(legacy.content[0].name, 'lookup');
+  assert.deepEqual(legacy.content[0].input, { q: 'x' });
 
   // Never emit an empty content array — Claude Code requires >= 1 block.
   const empty = openaiToAnthropic({ choices: [{ finish_reason: 'stop', message: { content: '' } }] }, 'm');
@@ -6006,7 +6033,7 @@ test('cli & runner: -r=<id> sets resume mode, missing/empty flag values emit cle
   assert.equal(badUri.json().error.type, 'invalid_request_error');
 });
 
-test('collectSseToOpenai & serve lifecycle: supports message.content, reasoning fallback, error frames, and drains logs after startup', async (t) => {
+test('collectSseToOpenai & serve lifecycle: supports message.content, reasoning field, error frames, and drains logs after startup', async (t) => {
   const fromMsg = collectSseToOpenai(
     sse({ model: 'm1', choices: [{ index: 0, delta: { content: 'Hello ' }, finish_reason: null }] }) +
       sse({ model: 'm1', choices: [{ index: 0, message: { role: 'assistant', content: 'world' }, finish_reason: 'stop' }] }) +
@@ -6018,7 +6045,18 @@ test('collectSseToOpenai & serve lifecycle: supports message.content, reasoning 
     sse({ model: 'r1', choices: [{ index: 0, delta: { reasoning_content: 'thought answer' }, finish_reason: 'stop' }] }) +
       'data: [DONE]\n\n',
   );
-  assert.equal(fromReasoning.choices[0].message.content, 'thought answer');
+  assert.equal(fromReasoning.choices[0].message.content, null);
+  assert.equal(fromReasoning.choices[0].message.reasoning_content, 'thought answer');
+
+  const fromLegacy = collectSseToOpenai(
+    sse({ model: 'r1', choices: [{ index: 0, delta: { function_call: { name: 'look', arguments: '{\"q\":' } } }] }) +
+      sse({ model: 'r1', choices: [{ index: 0, delta: { function_call: { arguments: '\"x\"}' } }, finish_reason: 'function_call' }] }) +
+      'data: [DONE]\n\n',
+  );
+  assert.equal(fromLegacy.choices[0].finish_reason, 'function_call');
+  assert.deepEqual(fromLegacy.choices[0].message.tool_calls, [
+    { id: 'call_0', type: 'function', function: { name: 'look', arguments: '{"q":"x"}' } },
+  ]);
 
   assert.throws(
     () => collectSseToOpenai(sse({ error: { message: 'lane boom' } }) + 'data: [DONE]\n\n'),
@@ -10522,4 +10560,103 @@ test('persistent session-pin save failure is logged sanitized and retried only o
   assert.equal(logs.filter((line) => line.includes('session pin save failed (EACCES)')).length, 2);
   assert.ok(logs.every((line) => !line.includes('/home/secret/path')));
   assert.equal(logs.filter((line) => line.includes('was not saved after 2 attempts')).length, 1);
+});
+
+test('anthropicToOpenai: disable_parallel_tool_use maps to parallel_tool_calls=false', () => {
+  const out = anthropicToOpenai(
+    {
+      model: 'm',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [{ name: 't', input_schema: { type: 'object', properties: {} } }],
+      tool_choice: { type: 'auto', disable_parallel_tool_use: true },
+    },
+    { model: 'm', haikuModel: 'm' },
+  );
+  assert.equal(out.parallel_tool_calls, false);
+  assert.equal(out.tool_choice, 'auto');
+
+  const allowed = anthropicToOpenai(
+    {
+      model: 'm',
+      messages: [{ role: 'user', content: 'hi' }],
+      tool_choice: { type: 'auto', disable_parallel_tool_use: false },
+    },
+    { model: 'm', haikuModel: 'm' },
+  );
+  assert.equal(allowed.parallel_tool_calls, undefined);
+});
+
+test('anthropicToOpenai: tool_result image parts stay real image_url content', () => {
+  const out = anthropicToOpenai(
+    {
+      model: 'm',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'call_1',
+              content: [
+                { type: 'text', text: 'screenshot:' },
+                { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' } },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+    { model: 'm', haikuModel: 'm' },
+  );
+  const tool = out.messages[0];
+  assert.equal(tool.role, 'tool');
+  assert.ok(Array.isArray(tool.content));
+  assert.deepEqual(tool.content[0], { type: 'text', text: 'screenshot:' });
+  assert.equal(tool.content[1].type, 'image_url');
+  assert.equal(tool.content[1].image_url.url, 'data:image/png;base64,aGVsbG8=');
+  assert.ok(!tool.content.some((part) => part.type === 'text' && part.text === '[image]'));
+
+  // A text-only result keeps the compact string shape.
+  const textOnly = anthropicToOpenai(
+    {
+      model: 'm',
+      messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_2', content: [{ type: 'text', text: 'plain' }] }] }],
+    },
+    { model: 'm', haikuModel: 'm' },
+  );
+  assert.equal(textOnly.messages[0].content, 'plain');
+});
+
+test('stream bridge: reasoning stays in thinking blocks and legacy function_call becomes tool_use', async () => {
+  const raw =
+    sse({ choices: [{ delta: { reasoning_content: 'considering' } }] }) +
+    sse({ choices: [{ delta: { content: 'answer' } }] }) +
+    sse({ choices: [{ delta: {}, finish_reason: 'stop' }] }) +
+    sse('[DONE]');
+  const events = [];
+  await bridgeOpenaiStreamToAnthropic(new Response(raw).body, (_, data) => events.push(data));
+  const deltas = events.filter((e) => e.type === 'content_block_delta').map((e) => e.delta);
+  assert.deepEqual(deltas, [
+    { type: 'thinking_delta', thinking: 'considering' },
+    { type: 'text_delta', text: 'answer' },
+  ]);
+  const blocks = events.filter((e) => e.content_block).map((e) => e.content_block.type);
+  assert.deepEqual(blocks, ['thinking', 'text']);
+
+  const legacyRaw =
+    sse({ choices: [{ delta: { function_call: { name: 'lookup', arguments: '{"q":' } } }] }) +
+    sse({ choices: [{ delta: { function_call: { arguments: '"x"}' } }, finish_reason: 'function_call' }] }) +
+    sse('[DONE]');
+  const legacyEvents = [];
+  await bridgeOpenaiStreamToAnthropic(new Response(legacyRaw).body, (_, data) => legacyEvents.push(data));
+  const toolStart = legacyEvents.find((e) => e.type === 'content_block_start' && e.content_block?.type === 'tool_use');
+  assert.ok(toolStart, 'legacy function_call emits a tool_use block');
+  assert.equal(toolStart.content_block.name, 'lookup');
+  const args = legacyEvents
+    .filter((e) => e.type === 'content_block_delta' && e.delta?.type === 'input_json_delta')
+    .map((e) => e.delta.partial_json)
+    .join('');
+  assert.deepEqual(JSON.parse(args), { q: 'x' });
+  const finalDelta = legacyEvents.find((e) => e.type === 'message_delta');
+  assert.equal(finalDelta.delta.stop_reason, 'tool_use');
 });

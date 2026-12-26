@@ -569,35 +569,79 @@ function anthropicToolChoiceToOpenai(choice) {
     return choice === 'any' ? 'required' : choice; // auto | none | required
   }
   if (typeof choice === 'object') {
-    if (choice.type === 'any') return 'required';
-    if (choice.type === 'tool') {
-      return { type: 'function', function: { name: choice.name } };
+    switch (choice.type) {
+      case 'auto':
+        return 'auto';
+      case 'none':
+        // Anthropic's {type:"none"} means "do not call any tool". Mapping it
+        // to "auto" let upstream models call tools anyway.
+        return 'none';
+      case 'any':
+        return 'required';
+      case 'tool':
+        return { type: 'function', function: { name: choice.name } };
+      default:
+        // Never silently downgrade an unknown/unsupported choice to "auto":
+        // that changes the caller's tool policy behind its back.
+        throw httpError(
+          400,
+          `OpenBridge: unsupported tool_choice type ${JSON.stringify(choice.type)}`,
+        );
     }
-    return 'auto';
   }
   return undefined;
 }
 
-function toolResultToText(content, isError) {
-  let text;
-  if (typeof content === 'string') {
-    text = content;
-  } else if (Array.isArray(content)) {
-    text = content
-      .map((b) => {
-        if (!b || typeof b !== 'object') return String(b);
-        if (b.type === 'text') return b.text || '';
-        if (b.type === 'image') return '[image]';
-        return '';
-      })
-      .filter(Boolean)
-      .join('\n');
-  } else if (content && typeof content === 'object') {
-    text = JSON.stringify(content);
-  } else {
-    text = '';
-  }
+function errorPrefix(text, isError) {
   return isError && !/^error:/i.test(text) ? `Error: ${text}` : text;
+}
+
+/**
+ * Convert an Anthropic tool_result content payload into OpenAI `role:"tool"`
+ * content. Vision-capable targets receive real image_url parts; the literal
+ * `[image]` placeholder is only used for an image block that cannot be
+ * encoded (missing/unsupported source).
+ */
+function toolResultToOpenaiContent(content, isError) {
+  if (typeof content === 'string') return errorPrefix(content, isError);
+  if (content && !Array.isArray(content) && typeof content === 'object') {
+    return errorPrefix(JSON.stringify(content), isError);
+  }
+  if (!Array.isArray(content)) return '';
+  let hasImage = false;
+  const parts = [];
+  for (const b of content) {
+    if (!b || typeof b !== 'object') {
+      if (b !== null && b !== undefined) parts.push({ type: 'text', text: String(b) });
+      continue;
+    }
+    if (b.type === 'text') {
+      if (b.text) parts.push({ type: 'text', text: b.text });
+      continue;
+    }
+    if (b.type === 'image') {
+      const img = imageBlockToOpenai(b);
+      if (img) {
+        hasImage = true;
+        parts.push(img);
+      } else {
+        parts.push({ type: 'text', text: '[image]' });
+      }
+    }
+  }
+  if (!hasImage) {
+    const text = parts
+      .filter((part) => part.type === 'text')
+      .map((part) => part.text)
+      .join('\n');
+    return errorPrefix(text, isError);
+  }
+  if (isError) {
+    const firstText = parts.find((part) => part.type === 'text');
+    if (firstText) firstText.text = errorPrefix(firstText.text, true);
+    else parts.unshift({ type: 'text', text: 'Error:' });
+  }
+  return parts;
 }
 
 function safeStringify(value) {
@@ -728,6 +772,7 @@ function convertMessage(msg, out, { targetModel = '' } = {}) {
 
   const textParts = [];
   const imageParts = [];
+  const reasoningParts = [];
   const toolCalls = [];
   const toolMessages = [];
 
@@ -756,21 +801,41 @@ function convertMessage(msg, out, { targetModel = '' } = {}) {
         toolMessages.push({
           role: 'tool',
           tool_call_id: block.tool_use_id || '',
-          content: toolResultToText(block.content, block.is_error),
+          content: toolResultToOpenaiContent(block.content, block.is_error),
         });
         break;
-      // thinking / redacted_thinking / document / server_tool_use /
-      // web_search_tool_result have no OpenAI-chat representation upstream.
+      case 'thinking':
+        // Preserve prior-turn reasoning in the provider reasoning field
+        // (DeepSeek-style) instead of silently dropping it.
+        if (typeof block.thinking === 'string' && block.thinking.length) reasoningParts.push(block.thinking);
+        break;
+      case 'redacted_thinking':
+        // Encrypted reasoning cannot be decoded for an OpenAI target; keep an
+        // explicit marker so the context is never silently discarded.
+        reasoningParts.push('[redacted_thinking]');
+        break;
+      // document / server_tool_use / web_search_tool_result have no
+      // OpenAI-chat representation upstream.
       default:
         break;
     }
   }
+  const reasoningContent = reasoningParts.length ? reasoningParts.join('\n\n') : '';
 
   if (role === 'assistant') {
     if (toolCalls.length) {
-      out.push({ role: 'assistant', content: textParts.join('\n\n') || '', tool_calls: toolCalls });
-    } else if (textParts.length || imageParts.length) {
-      out.push({ role: 'assistant', content: assembleOpenaiContent(textParts, imageParts) || '' });
+      out.push({
+        role: 'assistant',
+        content: textParts.join('\n\n') || '',
+        tool_calls: toolCalls,
+        ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
+      });
+    } else if (textParts.length || imageParts.length || reasoningContent) {
+      out.push({
+        role: 'assistant',
+        content: assembleOpenaiContent(textParts, imageParts) || '',
+        ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
+      });
     }
     return;
   }
@@ -808,6 +873,9 @@ export function anthropicToOpenai(body, { model, haikuModel, maxImageBytes, maxI
   if (tools) out.tools = tools;
   const toolChoice = anthropicToolChoiceToOpenai(body.tool_choice);
   if (toolChoice !== undefined) out.tool_choice = toolChoice;
+  if (body.tool_choice && typeof body.tool_choice === 'object' && body.tool_choice.disable_parallel_tool_use === true) {
+    out.parallel_tool_calls = false;
+  }
 
   if (typeof body.temperature === 'number') out.temperature = body.temperature;
   if (typeof body.top_p === 'number') out.top_p = body.top_p;
@@ -868,12 +936,13 @@ export function openaiToAnthropic(resp, servedModel, requestBody) {
   const content = [];
 
   const text = typeof msg.content === 'string' ? stripDsmlTags(msg.content) : '';
-  // Some free-tier models park the whole answer in reasoning_content and leave
-  // content empty — surface it as text rather than an empty reply.
+  // Keep provider reasoning separate from visible assistant text. It becomes
+  // a real Anthropic `thinking` block rather than leaking chain-of-thought
+  // into the user-visible answer.
   const reasoningRaw = typeof msg.reasoning === 'string' ? msg.reasoning : typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
   const reasoning = stripDsmlTags(reasoningRaw);
+  if (reasoning) content.push({ type: 'thinking', thinking: reasoning });
   if (text) content.push({ type: 'text', text });
-  else if (reasoning) content.push({ type: 'text', text: reasoning });
 
   for (const tc of msg.tool_calls || []) {
     content.push({
@@ -883,9 +952,20 @@ export function openaiToAnthropic(resp, servedModel, requestBody) {
       input: parseToolArguments(tc.function?.arguments),
     });
   }
+  // Legacy OpenAI `function_call` responses must synthesize a real tool_use
+  // block so stop_reason "tool_use" never arrives without a matching block.
+  if (msg.function_call && typeof msg.function_call === 'object') {
+    content.push({
+      type: 'tool_use',
+      id: msg.function_call.id || `toolu_${randomUUID()}`,
+      name: msg.function_call.name || 'unknown_tool',
+      input: parseToolArguments(msg.function_call.arguments),
+    });
+  }
 
   if (!content.length) content.push({ type: 'text', text: '' });
 
+  const hasToolCalls = (msg.tool_calls || []).length > 0 || Boolean(msg.function_call);
   const responseId = resp?.id ? String(resp.id) : '';
   return {
     id: responseId ? (responseId.startsWith('msg_') ? responseId : `msg_${responseId}`) : `msg_${randomUUID()}`,
@@ -893,7 +973,7 @@ export function openaiToAnthropic(resp, servedModel, requestBody) {
     role: 'assistant',
     model: servedModel || resp?.model || 'unknown',
     content,
-    stop_reason: mapFinishReason(choice.finish_reason, (msg.tool_calls || []).length > 0),
+    stop_reason: mapFinishReason(choice.finish_reason, hasToolCalls),
     stop_sequence: null,
     usage: streamUsage(
       resp?.usage,
@@ -990,7 +1070,7 @@ function streamUsage(usage, requestBody, outputChars) {
 }
 
 function contentOutputChars(content) {
-  return content.reduce((sum, block) => sum + (block.text ?? safeStringify(block.input)).length, 0);
+  return content.reduce((sum, block) => sum + (block.text ?? block.thinking ?? safeStringify(block.input)).length, 0);
 }
 
 /** Emit a complete Anthropic SSE document for one OpenAI JSON completion. */
@@ -1012,9 +1092,16 @@ export function bridgeNonStreamIntoSse(openaiResp, requestedModel, writeEvent, r
   });
   writeEvent('ping', { type: 'ping' });
   anthropic.content.forEach((block, i) => {
-    writeEvent('content_block_start', { type: 'content_block_start', index: i, content_block: block.type === 'text' ? { type: 'text', text: '' } : { type: 'tool_use', id: block.id, name: block.name, input: {} } });
+    const startBlock = block.type === 'text'
+      ? { type: 'text', text: '' }
+      : block.type === 'thinking'
+        ? { type: 'thinking', thinking: '' }
+        : { type: 'tool_use', id: block.id, name: block.name, input: {} };
+    writeEvent('content_block_start', { type: 'content_block_start', index: i, content_block: startBlock });
     if (block.type === 'text' && block.text) {
       writeEvent('content_block_delta', { type: 'content_block_delta', index: i, delta: { type: 'text_delta', text: block.text } });
+    } else if (block.type === 'thinking' && block.thinking) {
+      writeEvent('content_block_delta', { type: 'content_block_delta', index: i, delta: { type: 'thinking_delta', thinking: block.thinking } });
     } else if (block.type === 'tool_use') {
       writeEvent('content_block_delta', { type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: safeStringify(block.input) } });
     }
@@ -1358,30 +1445,45 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
             ? choice.message.content
             : '';
       const toolCalls = delta.tool_calls || choice.message?.tool_calls;
-      if (content || toolCalls) {
+      const legacyCall = delta.function_call || choice.message?.function_call;
+      const reasoning =
+        typeof delta.reasoning === 'string'
+          ? delta.reasoning
+          : typeof delta.reasoning_content === 'string'
+            ? delta.reasoning_content
+            : typeof choice.message?.reasoning === 'string'
+              ? choice.message.reasoning
+              : typeof choice.message?.reasoning_content === 'string'
+                ? choice.message.reasoning_content
+                : '';
+      if (content || toolCalls || legacyCall || reasoning) {
         ensureStarted();
+        if (reasoning) {
+          // Reasoning streams as a separate thinking block, never as text.
+          emitThinking(thinkStripper.push(reasoning));
+        }
         if (content) {
           appendText(stripper.push(content));
         }
-        if (toolCalls) {
+        if (toolCalls || legacyCall) {
           // Tool calls are buffered and only emitted once complete: a stream
           // truncated mid-call must never expose a half-built tool_use.
           flushCarry();
           closeText();
           closeThinking();
-          for (const tc of toolCalls) {
-            const idx = typeof tc.index === 'number' ? tc.index : 0;
+          const bufferCall = (idx, tc) => {
             let tb = toolBlocks.get(idx);
             if (!tb) {
               tb = { id: '', name: '', rawArgs: '', followingText: '', closed: false };
               toolBlocks.set(idx, tb);
               lastTool = tb;
             }
-            if (tb.closed) continue;
+            if (tb.closed) return;
             tb.id = appendToolField(tb.id, tc.id);
-            tb.name = appendToolField(tb.name, tc.function?.name);
-            if (tc.function?.arguments) {
-              tb.rawArgs += tc.function.arguments;
+            tb.name = appendToolField(tb.name, tc.function?.name ?? tc.name);
+            const args = tc.function?.arguments ?? tc.arguments;
+            if (args) {
+              tb.rawArgs += args;
             }
             // An id may arrive after the arguments. Only synthesize one at
             // normal finish, when no more upstream fields can arrive.
@@ -1389,7 +1491,12 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
               closeText();
               emitTool(tb);
             }
+          };
+          for (const tc of toolCalls || []) {
+            const idx = typeof tc.index === 'number' ? tc.index : 0;
+            bufferCall(idx, tc);
           }
+          if (legacyCall) bufferCall('legacy', legacyCall);
         }
       }
       if (choice.finish_reason) finishReason = choice.finish_reason;
@@ -2632,12 +2739,22 @@ export function collectSseToOpenai(rawText) {
         if (tc.function && tc.function.arguments) cur.function.arguments += tc.function.arguments;
         toolCalls.set(idx, cur);
       }
+      const legacyCall = delta.function_call || choice.message?.function_call;
+      if (legacyCall) {
+        const cur = toolCalls.get('legacy') || { id: legacyCall.id || null, type: 'function', function: { name: '', arguments: '' } };
+        if (legacyCall.name) cur.function.name += legacyCall.name;
+        if (legacyCall.arguments) cur.function.arguments += legacyCall.arguments;
+        toolCalls.set('legacy', cur);
+      }
     }
   }
-  const message = { role: 'assistant', content: content || reasoning || null };
+  // Keep reasoning in its own field; openaiToAnthropic turns it into a
+  // separate thinking block instead of visible assistant text.
+  const message = { role: 'assistant', content: content || null };
+  if (reasoning) message.reasoning_content = reasoning;
   if (toolCalls.size) {
     message.tool_calls = [...toolCalls.entries()]
-      .sort((a, b) => a[0] - b[0])
+      .sort((a, b) => (typeof a[0] === 'number' ? a[0] : Number.MAX_SAFE_INTEGER) - (typeof b[0] === 'number' ? b[0] : Number.MAX_SAFE_INTEGER))
       .map(([, v], i) => ({ ...v, id: v.id || `call_${i}` }));
   }
   return {
