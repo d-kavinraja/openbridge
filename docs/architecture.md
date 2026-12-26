@@ -578,3 +578,39 @@ Windows.
   focused helpers with tests.
 - **Never regress the Claude Code screen.** Background work is silent; only the
   foreground request may stream.
+
+## Universal bridge (`--source`, other clients, `serve`)
+
+`openbridge <client>` for clients other than Claude Code, any launch with
+`--source`, and `openbridge serve` use a second path that does not need OpenCode.
+
+```
+client ──► ingress route ──► canonical request ──► backend ──► canonical events ──► client format
+```
+
+- **`src/protocols/`** has one adapter per wire format: Anthropic Messages, OpenAI
+  Chat, OpenAI Responses and Gemini. Each converts to and from one internal
+  request and event shape, so a new format needs one adapter, not one per pair.
+- **`src/backends/`** finds providers. HTTP backends are called directly. CLI
+  backends (`claude-cli`, `codex`, `agy`) run the user's signed-in CLI as a model.
+- **`src/clients/`** sets each client's environment and arguments for one launch.
+  It does not edit the client's own config files.
+
+Rules the CLI backends rely on:
+
+- **The inner CLI never acts.** Its tools are disabled by its own flags and deny
+  rules, not by the prompt, and it runs in an empty temporary directory. Claude's
+  `Read` deny rule also stops `@path` mentions from attaching local files. If a
+  CLI version does not know a flag, the request fails instead of running unprotected.
+- **Tool calls go back to the client.** Claude's calls are caught by a loopback MCP
+  server that lives for one request. Codex and AGY reply with a JSON line.
+- **Nothing is cut silently.** AGY truncates any message over 192 KiB, so longer
+  prompts are sent as several messages. A prompt that still does not fit returns
+  HTTP 400 `prompt is too long`, which clients answer by compacting.
+- **Effort** is one scale from `none` to `ultra`. Each backend gets the highest
+  level it supports that is not above the request. Limits learned from a rejection
+  are remembered for the session.
+- **Responses history** is keyed by provider and model, so a `previous_response_id`
+  can never replay one account's conversation on another.
+- At most four processes run per CLI. Waiting and running requests stop when the
+  client disconnects. Exhausted quota returns a 429 marked as not retryable.

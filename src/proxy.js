@@ -31,6 +31,11 @@ import { createServeToolBridge } from './serve-tool-bridge.js';
 import { isContextGuardEnabled, parseScopedPath, resolveContextReserve } from './context.js';
 import { resolveModelContextInfoFromModels } from './context-resolver.js';
 import { createContextTracker } from './context-tracker.js';
+import {
+  createResponsesStateStore,
+  dispatchUniversalRequest,
+  sendProtocolError,
+} from './protocols/index.js';
 
 // ---------------------------------------------------------------------------
 // Model tier mapping
@@ -2480,7 +2485,7 @@ function constantTimeEqual(a, b) {
   return timingSafeEqual(bufA, bufB);
 }
 
-function extractProxyAuthToken(req) {
+function extractProxyAuthToken(req, url = null) {
   const auth = req.headers.authorization;
   if (typeof auth === 'string') {
     const match = /^Bearer\s+(\S+)$/i.exec(auth.trim());
@@ -2488,7 +2493,34 @@ function extractProxyAuthToken(req) {
   }
   const apiKey = req.headers['x-api-key'];
   if (typeof apiKey === 'string' && apiKey.trim()) return apiKey.trim();
+  const googKey = req.headers['x-goog-api-key'];
+  if (typeof googKey === 'string' && googKey.trim()) return googKey.trim();
+  const queryKey = url?.searchParams?.get('key');
+  if (typeof queryKey === 'string' && queryKey.trim()) return queryKey.trim();
   return '';
+}
+
+function resolveUniversalRoute(rawModel, opts) {
+  const requested = String(rawModel || '').trim().replace(/^models\//, '');
+  if (requested) {
+    const parsed = parseModelRef(requested, {
+      providers: opts.providers,
+      defaultRoute: opts.defaultRoute,
+      haikuRoute: opts.haikuRoute,
+      aliasMap: opts.catalog?.aliasMap,
+      customAliases: opts.customAliases,
+    });
+    if (parsed?.provider && opts.providers.has(parsed.provider)) {
+      return { provider: parsed.provider, modelId: parsed.modelId };
+    }
+    const slash = requested.indexOf('/');
+    if (slash > 0) {
+      const p = requested.slice(0, slash);
+      const m = requested.slice(slash + 1);
+      if (opts.providers.has(p) && m) return { provider: p, modelId: m };
+    }
+  }
+  return { provider: opts.defaultRoute.provider, modelId: opts.defaultRoute.modelId };
 }
 
 async function handleRequest(req, res, opts, log) {
@@ -2549,7 +2581,58 @@ async function handleRequest(req, res, opts, log) {
 
   // Gateway model discovery — feeds Claude Code's /model picker with every
   // connected provider's models (served as claude-code/<provider>/<model>).
+  // `?format=openai` (or `/v1/openai/models`) returns OpenAI-shaped list;
+  // `/v1beta/models` returns Gemini-shaped list.
+  if (req.method === 'GET' && url.pathname === '/v1/openai/models') {
+    const allEntries = catalogEntriesForList(catalog);
+    res.writeHead(200, JSON_HDR);
+    res.end(
+      JSON.stringify({
+        object: 'list',
+        data: allEntries.map((e) => ({
+          id: `${e.provider}/${e.modelId || e.id}`,
+          object: 'model',
+          created: Math.floor(Date.now() / 1000),
+          owned_by: e.provider || 'openbridge',
+        })),
+      }),
+    );
+    return;
+  }
+  if (req.method === 'GET' && url.pathname === '/v1beta/models') {
+    const allEntries = catalogEntriesForList(catalog);
+    res.writeHead(200, JSON_HDR);
+    res.end(
+      JSON.stringify({
+        models: allEntries.map((e) => {
+          const mid = `${e.provider}/${e.modelId || e.id}`;
+          return {
+            name: `models/${mid}`,
+            displayName: e.data?.display_name || mid,
+            supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
+          };
+        }),
+      }),
+    );
+    return;
+  }
   if (req.method === 'GET' && url.pathname === '/v1/models') {
+    if (url.searchParams.get('format') === 'openai') {
+      const allEntries = catalogEntriesForList(catalog);
+      res.writeHead(200, JSON_HDR);
+      res.end(
+        JSON.stringify({
+          object: 'list',
+          data: allEntries.map((e) => ({
+            id: `${e.provider}/${e.modelId || e.id}`,
+            object: 'model',
+            created: Math.floor(Date.now() / 1000),
+            owned_by: e.provider || 'openbridge',
+          })),
+        }),
+      );
+      return;
+    }
     const query = parseModelsListQuery(url);
     if (query.error) {
       sendAnthropicError(res, 400, 'invalid_request_error', query.error);
@@ -2664,6 +2747,87 @@ async function handleRequest(req, res, opts, log) {
     } catch (err) {
       if (err.statusCode === 413 || err.statusCode === 408) sendBodyLimitError(req, res, err);
       else sendAnthropicError(res, err.statusCode || 500, 'invalid_request_error', err.message);
+    }
+    return;
+  }
+
+  // Universal ingress routes: OpenAI Chat, OpenAI Responses, and Gemini.
+  const geminiMatch = req.method === 'POST'
+    ? /^\/v1beta\/models\/(.+?):(generateContent|streamGenerateContent)$/.exec(url.pathname)
+    : null;
+  const universalProto =
+    req.method === 'POST' && url.pathname === '/v1/chat/completions'
+      ? 'openai-chat'
+      : req.method === 'POST' && url.pathname === '/v1/responses'
+        ? 'openai-responses'
+        : geminiMatch
+          ? 'gemini'
+          : null;
+  if (universalProto) {
+    if (opts.authToken && !constantTimeEqual(extractProxyAuthToken(req, url), opts.authToken)) {
+      sendProtocolError(res, universalProto, 401, 'OpenBridge: missing or invalid authentication token', 'authentication_error');
+      return;
+    }
+    if (!isJsonContentType(req.headers['content-type'])) {
+      sendProtocolError(res, universalProto, 415, 'OpenBridge: Content-Type must be application/json', 'invalid_request_error');
+      return;
+    }
+    let body;
+    try {
+      const raw = await readBody(req, opts.maxBodyBytes);
+      body = safeParseJson(raw);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendProtocolError(res, universalProto, 400, 'Request body must be a valid JSON object', 'invalid_request_error');
+        return;
+      }
+    } catch (err) {
+      if (err.statusCode === 413) sendProtocolError(res, universalProto, 413, err.message, 'invalid_request_error');
+      else sendProtocolError(res, universalProto, err.statusCode || 400, err.message, 'invalid_request_error');
+      return;
+    }
+    let geminiModel = '';
+    if (geminiMatch) {
+      try {
+        geminiModel = decodeURIComponent(geminiMatch[1]);
+      } catch {
+        sendProtocolError(res, 'gemini', 400, 'Malformed model identifier', 'invalid_request_error');
+        return;
+      }
+    }
+    const modelHint = geminiMatch ? geminiModel : body.model;
+    const route = resolveUniversalRoute(modelHint, opts);
+    const provider = opts.providers.get(route.provider);
+    if (!provider) {
+      sendProtocolError(res, universalProto, 404, `OpenBridge: unknown provider ${route.provider}`, 'not_found_error');
+      return;
+    }
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    req.once('aborted', onAbort);
+    res.once('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+    try {
+      await dispatchUniversalRequest({
+        clientProtocol: universalProto,
+        body,
+        modelHint,
+        servedModel: `${route.provider}/${route.modelId}`,
+        streamHint: geminiMatch ? geminiMatch[2] === 'streamGenerateContent' : Boolean(body.stream),
+        route,
+        provider,
+        fetchImpl,
+        stateStore: opts.responsesStateStore,
+        effortOverride: opts.effort,
+        res,
+        signal: controller.signal,
+        log,
+      });
+    } catch (err) {
+      log(`[openbridge] universal ${universalProto} failed: ${err.stack || err.message}`);
+      sendProtocolError(res, universalProto, err.statusCode || 502, `OpenBridge translation failed: ${err.message}`, 'api_error');
+    } finally {
+      req.removeListener('aborted', onAbort);
     }
     return;
   }
@@ -4658,22 +4822,58 @@ async function handleMessages(req, res, opts, log) {
     log(`[openbridge] route: ${current.provider} -> ${current.modelId}`);
 
     const attemptStart = Date.now();
-    const outcome = await attemptRoute({
-      res,
-      body,
-      req,
-      route: current,
-      provider,
-      opts,
-      log,
-      requestedModel,
-      requestedRoute: parsedRequested,
-      writeEvent,
-      isBackground,
-      sessionId,
-      beforeResponse: persistSuccessfulRoute,
-      downstreamSignal,
-    });
+    let outcome;
+    if (
+      typeof provider.invoke === 'function' ||
+      provider.compat === 'openai-responses' ||
+      provider.compat === 'gemini'
+    ) {
+      const uRes = await dispatchUniversalRequest({
+        clientProtocol: 'anthropic',
+        body,
+        modelHint: requestedModel,
+        servedModel: servedModelId(current.provider, current.modelId),
+        streamHint: Boolean(body.stream),
+        route: current,
+        provider,
+        fetchImpl: opts.fetchImpl,
+        stateStore: opts.responsesStateStore,
+        effortOverride: opts.effort,
+        res,
+        signal: downstreamSignal,
+        log,
+      });
+      outcome = uRes.aborted
+        ? { downstreamAborted: true }
+        : uRes.ok
+          ? {
+              ok: true,
+              usage: {
+                input_tokens: uRes.usage?.inputTokens || 0,
+                output_tokens: uRes.usage?.outputTokens || 0,
+                cache_read_input_tokens: uRes.usage?.cacheReadTokens || 0,
+                cache_creation_input_tokens: uRes.usage?.cacheWriteTokens || 0,
+              },
+            }
+          : { ok: false, status: uRes.status || 502, authFailure: uRes.status === 401 || uRes.status === 403, committed: res.headersSent };
+    } else {
+      outcome = await attemptRoute({
+        res,
+        body,
+        req,
+        route: current,
+        provider,
+        opts,
+        log,
+        requestedModel,
+        requestedRoute: parsedRequested,
+        writeEvent,
+        isBackground,
+        sessionId,
+        beforeResponse: persistSuccessfulRoute,
+        downstreamSignal,
+      });
+    }
     // The client is gone: never fail over, retry, or record a provider
     // failure for a disconnect that was not the upstream's fault.
     if (outcome?.downstreamAborted) return;
@@ -4853,6 +5053,7 @@ export function startProxy(opts) {
         liveModels,
         modelMeta,
         freeModels: freeModels.size ? freeModels : undefined,
+        ...(typeof cfg.invoke === 'function' ? { invoke: cfg.invoke } : {}),
       });
     }
   }
@@ -5116,12 +5317,15 @@ export function startProxy(opts) {
     else if (!flushTimer) { flushTimer = setTimeout(flushStats, 200); flushTimer.unref?.(); }
   } : null;
 
+  const responsesStateStore = opts?.responsesStateStore || createResponsesStateStore();
   const sharedOpts = {
     ...resolveRequestLimits(opts),
     providers,
     defaultRoute,
     haikuRoute,
     fetchImpl,
+    responsesStateStore,
+    effort: opts?.effort || null,
     warnAuthOnce,
     warnAutoModeOnce,
     catalog,
@@ -5177,9 +5381,10 @@ export function startProxy(opts) {
   });
   let closePromise = null;
 
+  const listenPort = Number.isInteger(Number(opts?.port)) && Number(opts.port) >= 0 && Number(opts.port) <= 65535 ? Number(opts.port) : 0;
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
+    server.listen(listenPort, '127.0.0.1', () => {
       const { port } = server.address();
       resolve({
         server,

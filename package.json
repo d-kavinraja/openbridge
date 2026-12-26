@@ -11,7 +11,10 @@
     ".": "./src/proxy.js",
     "./opencode": "./src/opencode.js",
     "./runner": "./src/runner.js",
-    "./proxy": "./src/proxy.js"
+    "./proxy": "./src/proxy.js",
+    "./protocols": "./src/protocols/index.js",
+    "./backends": "./src/backends/index.js",
+    "./clients": "./src/clients/index.js"
   },
   "files": [
     "bin/",

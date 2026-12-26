@@ -52,6 +52,8 @@ import {
   terminateOwnedOpencodeChildren,
 } from '../src/opencode.js';
 import { createModelContextResolver } from '../src/context-resolver.js';
+import { discoverUniversalBackends } from '../src/backends/index.js';
+import { resolveClientAdapter, runClientHarness } from '../src/clients/index.js';
 import { generateTabToken, isOwnWindowLaunchEnabled, overrideConflictWarning, tabIdForToken } from '../src/context.js';
 import { buildModelCatalog, servedModelId, startProxy } from '../src/proxy.js';
 import {
@@ -116,6 +118,10 @@ FLAGS (must come before the "claude" subcommand)
                           skips all checks and requires explicit opt-in)
   --allow-tool <rule>     Add a Claude Code permission allow rule for non-Claude lanes
                           (repeatable; e.g. --allow-tool 'Bash(npm test:*)')
+  --source <list>         Use signed-in CLIs or API keys instead of OpenCode: claude-cli,
+                          codex, agy, gemini, env, opencode (comma-separated)
+  --effort <level>        Reasoning effort for the whole session: low, medium, high,
+                          xhigh, max. Models with a lower limit get their highest level
   --list                  List the active provider's chat-capable models, then exit
   --favorites             With --list, show only favorite/pinned models
   --refresh               Refresh the catalog via "opencode models --refresh"
@@ -137,6 +143,9 @@ provider) becomes the default, never a hardcoded free id.
 
 ALIASES
   claude, --claude, claude-code   Launch Claude Code; arguments after it are forwarded
+  codex, agy, opencode, gemini, aider
+                                  Launch another client; arguments after it are forwarded
+  serve [--port <n>]              Run the gateway only, for editors and custom clients
   favorites <add|remove|list>     Manage favorite/pinned models (also pin/unpin)
   stats [--json] [--reset] [--since <window>]  Show or reset local usage/latency/failover stats
   doctor [--json] [--probe]       Diagnose Node, OpenCode, Claude, credentials, state, and proxy
@@ -154,6 +163,8 @@ EXAMPLES
   openbridge --provider openrouter --list # inspect that provider's models
   openbridge --provider openrouter --claude -p "hello"   # --claude alias + forwarded -p
   openbridge --list                       # inspect the default (Zen) setup
+  openbridge --source claude-cli -m claude-cli/sonnet codex   # Claude inside Codex
+  openbridge --source agy -m agy/default claude               # Gemini inside Claude Code
 
 RESUMING A BRIDGED SESSION
   Use "openbridge -m <provider>/<model> claude --resume <session-id>" (OpenBridge
@@ -186,6 +197,9 @@ ENVIRONMENT
   OPENBRIDGE_UPSTREAM_TIMEOUT_MS=900000     direct response headers or entire non-streaming response
   OPENBRIDGE_STREAM_IDLE_TIMEOUT_MS=900000  direct SSE idle timeout, refreshed by upstream bytes
   OPENBRIDGE_OFFLINE=1                        skip live OpenCode service catalog (offline status; no live-service fetch/spawn)
+  OPENBRIDGE_OLLAMA_URL                       local Ollama base URL for universal backend discovery
+  OPENBRIDGE_LMSTUDIO_URL                     local LM Studio base URL for universal backend discovery
+  OPENBRIDGE_CLAUDE_BACKEND=1                 enable claude-cli MCP-intercepted subprocess backend
   OPENBRIDGE_LIVE_CATALOG=0                   skip the live OpenCode service catalog (offline fallback)
   OPENBRIDGE_REFRESH=1                        request opencode models --refresh in offline/fallback catalog sync
   OPENBRIDGE_PREFER_FAVORITES=1               prefer favorite models when auto-selecting a default
@@ -204,6 +218,7 @@ ENVIRONMENT
   OPENCODE_MODELS_PATH                        alternate models cache path
   OPENCODE_STATE_DIR / OPENCODE_SERVICE_JSON  alternate state dir / explicit service.json path
   OPENCODE_CONFIG_CONTENT                     inline OpenCode config JSON; the serve tool bridge merges into it (a non-object value skips the bridge)
+  OPENCODE_PATH                               explicit opencode executable path for the opencode client harness
   CLAUDE_PATH                                 explicit claude executable path
 
 Everything stays local: the proxy binds to 127.0.0.1 on an OS-assigned port,
@@ -222,13 +237,21 @@ export function parseCli(argv) {
   let command = null;
 
   const usageError = (message) => Object.assign(new Error(message), { usageError: true });
+  const checkEffort = (value) => {
+    const level = String(value).toLowerCase();
+    if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(level)) throw usageError(`Invalid --effort "${value}" (use low, medium, high, xhigh, or max)`);
+    return level;
+  };
   const needValue = (name) => {
     throw usageError(`Flag ${name} requires a value`);
   };
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (command) {
+    if (command === 'serve' && !a.startsWith('-')) {
+      throw usageError(`Unexpected argument for serve: ${a}`);
+    }
+    if (command && command !== 'serve') {
       // Everything after the "claude" subcommand belongs to claude — forward
       // untouched (including claude's own -p/--print).
       claudeArgs.push(a);
@@ -243,6 +266,8 @@ export function parseCli(argv) {
     if (a === 'favorites') { command = 'favorites'; favoritesArgs = argv.slice(i + 1); break; }
     if (a === 'stats') { command = 'stats'; statsArgs = argv.slice(i + 1); break; }
     if (a === 'doctor') { command = 'doctor'; doctorArgs = argv.slice(i + 1); break; }
+    if (a === 'serve') { command = 'serve'; continue; }
+    if (resolveClientAdapter(a)) { command = resolveClientAdapter(a).id; continue; }
     if (a === 'pin' || a === 'unpin') {
       command = 'favorites';
       favoritesArgs = [a === 'pin' ? 'add' : 'remove', ...argv.slice(i + 1)];
@@ -257,6 +282,7 @@ export function parseCli(argv) {
       continue;
     }
     if (a === '--') {
+      if (command === 'serve') throw usageError('serve does not accept forwarded arguments');
       // OpenBridge flags end here. With no explicit subcommand, `--` implies
       // `claude`; a first token that is itself a claude alias is consumed.
       const rest = argv.slice(i + 1);
@@ -274,6 +300,12 @@ export function parseCli(argv) {
     if (a === '--model' || a === '-m') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.model = argv[++i]; continue; }
     if (a === '--haiku-model') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.haikuModel = argv[++i]; continue; }
     if (a === '--provider' || a === '-p') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.provider = argv[++i]; continue; }
+    if (a === '--source') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.source = argv[++i]; continue; }
+    if (a === '--effort') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.effort = checkEffort(argv[++i]); continue; }
+    if (a.startsWith('--effort=')) { flags.effort = checkEffort(a.slice('--effort='.length) || needValue('--effort')); continue; }
+    if (a === '--port') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.port = argv[++i]; continue; }
+    if (a.startsWith('--source=')) { flags.source = a.slice('--source='.length) || needValue('--source'); continue; }
+    if (a.startsWith('--port=')) { flags.port = a.slice('--port='.length) || needValue('--port'); continue; }
     if (a.startsWith('--model=')) { flags.model = a.slice('--model='.length) || needValue('--model'); continue; }
     if (a.startsWith('--haiku-model=')) { flags.haikuModel = a.slice('--haiku-model='.length) || needValue('--haiku-model'); continue; }
     if (a.startsWith('--provider=')) { flags.provider = a.slice('--provider='.length) || needValue('--provider'); continue; }
@@ -294,7 +326,13 @@ export function parseCli(argv) {
   }
   if (command) {
     const allowedByCommand = {
-      claude: new Set(['--model', '--haiku-model', '--provider', '--permission-mode', '--allow-tool', '--refresh', '--verbose']),
+      agy: new Set(['--model', '--provider', '--source', '--effort', '--refresh', '--verbose']),
+      claude: new Set(['--model', '--haiku-model', '--provider', '--permission-mode', '--allow-tool', '--source', '--effort', '--refresh', '--verbose']),
+      codex: new Set(['--model', '--provider', '--source', '--effort', '--refresh', '--verbose']),
+      gemini: new Set(['--model', '--provider', '--source', '--effort', '--refresh', '--verbose']),
+      opencode: new Set(['--model', '--provider', '--source', '--effort', '--refresh', '--verbose']),
+      aider: new Set(['--model', '--provider', '--source', '--effort', '--refresh', '--verbose']),
+      serve: new Set(['--model', '--provider', '--source', '--effort', '--port', '--refresh', '--verbose']),
       favorites: new Set(['--provider', '--refresh', '--verbose']),
       stats: new Set(),
       doctor: new Set(),
@@ -308,6 +346,9 @@ export function parseCli(argv) {
       ['--provider', Boolean(flags.provider)],
       ['--permission-mode', Boolean(flags.permissionMode)],
       ['--allow-tool', flags.allowedTools?.length > 0],
+      ['--source', Boolean(flags.source)],
+      ['--effort', Boolean(flags.effort)],
+      ['--port', Boolean(flags.port)],
       ['--refresh', flags.refresh],
       ['--verbose', flags.verbose],
     ];
@@ -848,6 +889,208 @@ async function doList(flags, { env = process.env, homedir = resolveHomedir(env) 
   process.exitCode = initial && !emptyFavorites ? 0 : 1;
 }
 
+/**
+ * Apply explicitly requested permission options to a `--source` Claude launch.
+ * Without them the user's own Claude Code settings stay in charge.
+ */
+export function withRequestedPermissions(args, { flags = {}, model = '', env = process.env } = {}) {
+  const requested = flags.permissionMode || flags.allowedTools?.length ||
+    env.OPENBRIDGE_PERMISSION_MODE?.trim() || env.OPENBRIDGE_ALLOWED_TOOLS?.trim();
+  if (!requested) return { args, note: null };
+  const profile = resolveClaudePermissionProfile({
+    model, claudeArgs: args, env, permissionMode: flags.permissionMode, allowedTools: flags.allowedTools,
+  });
+  const next = withPermissionModeArg(args, profile.defaultMode);
+  if (!profile.settings) return { args: next, note: null };
+  if (hasSettingsFlag(args)) {
+    return { args: next, note: 'your --settings flag takes precedence, so OpenBridge permission rules were not added' };
+  }
+  return { args: ['--settings', JSON.stringify(profile.settings), ...next], note: null };
+}
+
+async function doUniversalCommand(command, args, flags) {
+  const log = createVerboseLog(flags.verbose);
+  // Once a client owns the terminal, a stray line would corrupt its screen.
+  let clientOwnsTerminal = false;
+  const warn = (m) => {
+    if (clientOwnsTerminal && !flags.verbose) return;
+    process.stderr.write(`${m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`}\n`);
+  };
+  const sources = flags.source ? flags.source.split(',').map((s) => s.trim()).filter(Boolean) : null;
+
+  // Optionally merge OpenCode providers when available (never required).
+  const ocRegistry = new Map();
+  let ocModels = [];
+  let ocBinary = null;
+  if (!sources || sources.includes('opencode')) {
+    try {
+      const install = detectInstallation();
+      if (install.installed) {
+        ocBinary = install.binary;
+        const connected = listConnectedProviders(install.discovery);
+        for (const p of connected) {
+          if (!p.routable) continue;
+          const up = resolveUpstream(install.discovery, { provider: p.id });
+          if (up?.baseUrl) {
+            ocRegistry.set(p.id, {
+              baseUrl: up.baseUrl,
+              token: up.token || '',
+              authScheme: up.authScheme || 'bearer',
+              compat: up.nativeAnthropic ? 'anthropic' : 'openai',
+              nativeAnthropic: Boolean(up.nativeAnthropic),
+              label: p.id,
+            });
+          }
+        }
+        const sync = await syncAllCatalogs({
+          providers: connected,
+          discovery: install.discovery,
+          config: install.discovery.config,
+          timeoutMs: syncTimeoutFromEnv(),
+        });
+        ocModels = Array.isArray(sync?.models) ? sync.models : [];
+      }
+    } catch (err) {
+      log(`opencode discovery skipped: ${err?.message || err}`);
+    }
+  }
+
+  const discovered = discoverUniversalBackends({
+    env: process.env,
+    sources,
+    opencodeRegistry: ocRegistry,
+    opencodeModels: ocModels,
+  });
+  for (const n of discovered.notes) log(n);
+
+  if (!discovered.providers.size) {
+    process.stderr.write(
+      'openbridge: no connected providers found.\n' +
+        'Set an API key env var (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY),\n' +
+        'set OLLAMA_HOST / OPENBRIDGE_OLLAMA_URL, sign in to OpenCode/Codex/Gemini, or pass --source claude-cli.\n',
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  if (flags.provider && !discovered.providers.has(flags.provider)) {
+    process.stderr.write(`openbridge: Unknown provider "${flags.provider}". Available providers: ${[...discovered.providers.keys()].join(', ')}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  const requestedProvider = flags.provider || discovered.providers.keys().next().value;
+  let defaultModel = discovered.models.find((m) => m.provider === requestedProvider)?.modelId
+    || 'default';
+  let defaultProvider = requestedProvider;
+
+  if (flags.model) {
+    const slash = flags.model.indexOf('/');
+    if (slash > 0 && discovered.providers.has(flags.model.slice(0, slash))) {
+      defaultProvider = flags.model.slice(0, slash);
+      defaultModel = flags.model.slice(slash + 1);
+    } else {
+      defaultModel = flags.model;
+    }
+  }
+
+  const authToken = randomBytes(32).toString('hex');
+  const requestedPort = flags.port !== undefined && flags.port !== null ? Number(flags.port) : 0;
+  if (flags.port !== undefined && flags.port !== null && (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535)) {
+    process.stderr.write(`openbridge: invalid --port value "${flags.port}" (expected 0-65535)\n`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const proxy = await startProxy({
+    providers: discovered.providers,
+    opencodeBinary: ocBinary,
+    defaultRoute: { provider: defaultProvider, modelId: defaultModel },
+    haikuRoute: { provider: defaultProvider, modelId: defaultModel },
+    models: discovered.models,
+    logger: log,
+    warn,
+    authToken,
+    port: requestedPort,
+    effort: flags.effort || null,
+    recordStats: false,
+  });
+
+  if (command === 'serve') {
+    const base = `http://127.0.0.1:${proxy.port}`;
+    process.stdout.write(
+      [
+        `openbridge universal gateway listening on ${base}`,
+        `  auth token : ${authToken}`,
+        `  default    : ${defaultProvider}/${defaultModel}`,
+        `  providers  : ${[...discovered.providers.keys()].join(', ')}`,
+        `  models     : ${discovered.models.length}`,
+        '',
+        'Endpoints:',
+        `  Anthropic Messages    : POST ${base}/v1/messages`,
+        `  OpenAI Chat           : POST ${base}/v1/chat/completions`,
+        `  OpenAI Responses      : POST ${base}/v1/responses`,
+        `  Gemini GenerateContent: POST ${base}/v1beta/models/<model>:streamGenerateContent`,
+        `  Model catalogs        : GET  ${base}/v1/models  |  ?format=openai  |  /v1beta/models`,
+        '',
+      ].join('\n'),
+    );
+    await new Promise((resolve) => {
+      const stop = () => {
+        process.removeListener('SIGINT', stop);
+        process.removeListener('SIGTERM', stop);
+        resolve();
+      };
+      process.on('SIGINT', stop);
+      process.on('SIGTERM', stop);
+    });
+    await proxy.close();
+    process.exitCode = 0;
+    return;
+  }
+
+  const adapter = resolveClientAdapter(command);
+  const contextTokens = discovered.models.find(m => m.provider === defaultProvider && m.modelId === defaultModel)?.context
+    || discovered.providers.get(defaultProvider)?.contextTokens || null;
+  const execPath = adapter.findExecutable({ env: process.env });
+  if (!execPath) {
+    await proxy.close();
+    process.stderr.write(`openbridge: ${adapter.notFoundHint}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const childEnv = adapter.buildEnv({
+    env: process.env,
+    port: proxy.port,
+    token: authToken,
+    models: discovered.models,
+    model: `${defaultProvider}/${defaultModel}`,
+    contextTokens,
+  });
+  if (command === 'claude') {
+    const permissions = withRequestedPermissions(args, { flags, model: `${defaultProvider}/${defaultModel}` });
+    args = permissions.args;
+    if (permissions.note) warn(permissions.note);
+  }
+  const childArgs = adapter.buildArgs({
+    contextTokens,
+    port: proxy.port,
+    majorVersion: adapter.detectVersion?.(execPath) ?? null,
+    args,
+    model: `${defaultProvider}/${defaultModel}`,
+    explicitModel: Boolean(flags.model),
+  });
+  clientOwnsTerminal = true;
+  if (!flags.verbose) proxy.setQuiet?.(true);
+  const code = await runClientHarness({
+    execPath,
+    args: childArgs,
+    env: childEnv,
+    proxyClose: proxy.close,
+  });
+  process.exitCode = typeof code === 'number' ? code : 1;
+}
+
 async function main() {
   const { flags, command, claudeArgs, favoritesArgs, statsArgs, doctorArgs } = parseCli(process.argv.slice(2));
   const env = process.env;
@@ -861,6 +1104,11 @@ async function main() {
   if (command === 'favorites') { await doFavorites(favoritesArgs, flags); return; }
   if (command === 'stats') { doStats(statsArgs, flags.help); return; }
   if (command === 'doctor') { await doDoctor(doctorArgs, flags.help, { env, homedir }); return; }
+  if (command === 'serve' || (command === 'claude' ? flags.source : resolveClientAdapter(command))) {
+    if (flags.help) return showUsage(HELP);
+    await doUniversalCommand(command, claudeArgs, flags);
+    return;
+  }
   if (flags.help) return showUsage(HELP);
   if (flags.list) {
     await doList(flags, { env, homedir });
@@ -872,6 +1120,9 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+
+  // Without --source, Claude Code sends its own effort through unchanged.
+  if (flags.effort && !claudeArgs.some(a => a === '--effort' || a.startsWith('--effort='))) claudeArgs.unshift('--effort', flags.effort);
 
   const verbose = flags.verbose;
   // Once claude owns the terminal, stderr belongs to its TUI renderer: any

@@ -480,3 +480,14 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.cache\openbridge"
 
 Uninstall the CLI with `npm uninstall -g openbridge`. Your OpenCode credentials
 and configuration are untouched.
+
+## Universal bridge (`--source`)
+
+| Message | What to do |
+| --- | --- |
+| `<name> CLI has reached its usage limit` | Wait for the plan's reset, or choose another `--source`. |
+| `<name> CLI is not signed in` | Run that CLI once on its own and sign in. |
+| `<name> CLI does not support the options that keep its own tools off` | Update that CLI. OpenBridge will not run it without them. |
+| `prompt is too long` | Compact or start a new chat. AGY as the client cannot be told the model's limit, so it does not compact by itself. |
+| AGY prints `no output produced` in `--print` mode | The model asked to run a command and AGY cannot ask you in that mode. Use it interactively, or allow the command in AGY's settings. |
+| `<name> CLI not found on PATH` | Install it, or set `CLAUDE_PATH`, `CODEX_PATH`, `AGY_PATH` or `OPENCODE_PATH`. |

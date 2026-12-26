@@ -423,6 +423,53 @@ activity, or token counts are invented while the provider is silent.
 More detail, including the session state machine and truncation recovery:
 [docs/architecture.md](docs/architecture.md).
 
+## Use any client with any signed-in CLI
+
+OpenBridge can put a different model behind each coding CLI, using the logins
+you already have. OpenCode is not required.
+
+```bash
+openbridge --source claude-cli -m claude-cli/sonnet codex   # Claude inside Codex
+openbridge --source claude-cli -m claude-cli/sonnet agy     # Claude inside Antigravity
+openbridge --source agy -m agy/default claude               # Gemini inside Claude Code
+openbridge --source codex -m codex/default opencode         # Codex inside OpenCode
+openbridge --source claude-cli,agy serve --port 4141        # gateway for editors
+```
+
+Clients: `claude`, `codex`, `agy`, `opencode`, `gemini`, `aider`, or `serve`.
+Sources: `claude-cli`, `codex`, `agy`, `gemini`, `env` (API keys, Ollama, LM
+Studio), and `opencode`. Arguments after the client name are passed to it.
+
+How the `claude-cli`, `codex` and `agy` sources behave:
+
+- **The client keeps control of your machine.** The CLI behind OpenBridge acts
+  only as a model. Its own file, shell, browser and connector tools are switched
+  off, so every action goes through the client's permission prompts.
+- `claude-cli` streams text as it arrives. `codex` and `agy` replies arrive all
+  at once, because a tool request can only be recognized when it is complete.
+- **Effort carries over.** The level you pick in the client reaches the model. If
+  the model stops at a lower level, it gets its highest one (`max` becomes
+  `high`). If the client's own menu stops too early, set the level for the whole
+  session with `openbridge --effort max ...`. AGY model names that end in a level,
+  such as `agy/gemini-4-neon-high`, keep that level.
+- **Long chats are compacted in time.** Claude Code, Codex and OpenCode are told
+  how much the model can hold: about 900K tokens for `claude-cli`, 230K for
+  `codex` and 180K for `agy`. A chat that is still too long gets a clear error
+  instead of being cut. AGY as the client can't be told, so start a new chat
+  there if you see that error.
+- Each source runs at most 4 processes at a time; further requests wait.
+- Images are not passed on. The model is told that one was left out.
+- Codex starts without ChatGPT connectors, which can add hundreds of tools to
+  every request. Bring them back with `openbridge ... codex --enable apps`.
+- Requests count against each CLI's own plan and are subject to its terms.
+
+Check the routes on your machine with your own accounts (uses a little quota):
+
+```bash
+node scripts/live-matrix.mjs                     # every client and source
+node scripts/live-matrix.mjs claude,agy codex    # only these clients and sources
+```
+
 ## Environment variables
 
 | Variable | Purpose |
@@ -432,6 +479,9 @@ More detail, including the session state machine and truncation recovery:
 | `OPENBRIDGE_PREFER_FAVORITES=1` | Prefer the first routable favorite when auto-selecting a default model |
 | `OPENBRIDGE_LIVE_CATALOG=0` | Skip the live OpenCode service catalog and use the offline fallback (`opencode models` + provider `/models` + cache) |
 | `OPENBRIDGE_OFFLINE=1` | Skip the live OpenCode service catalog without contacting or spawning the local service; doctor reports offline status |
+| `OPENBRIDGE_OLLAMA_URL` | Local Ollama base URL for universal backend discovery |
+| `OPENBRIDGE_LMSTUDIO_URL` | Local LM Studio base URL for universal backend discovery |
+| `OPENBRIDGE_CLAUDE_BACKEND=1` | Enable the `claude-cli` MCP-intercepted subprocess backend |
 | `OPENBRIDGE_REFRESH=1` | Request `opencode models --refresh` during offline/fallback catalog sync (does not bypass the live service cache; use `--refresh` for that) |
 | `OPENBRIDGE_SYNC_TIMEOUT_MS` | Timeout in ms for the live `/models` catalog sync on `--list` and launch (default 2000); the doctor `--probe` catalog check uses a fixed 2000 ms probe timeout and does not read this variable |
 | `OPENBRIDGE_SERVE_PROMPT_MAX_CHARS` | Character budget for the `opencode serve` prompt containing system instructions, tool definitions, and conversation history (default 64000, min 512, max 240000; pins the active user task, compacts tool schemas, caps each tool result with an explicit truncation notice, and trims older turns first) |
@@ -464,6 +514,7 @@ More detail, including the session state machine and truncation recovery:
 | `OPENCODE_STATE_DIR` | Alternate OpenCode state directory containing `service.json` (checked after `OPENCODE_SERVICE_JSON` and before `XDG_STATE_HOME`) |
 | `OPENCODE_SERVICE_JSON` | Explicit path to the running OpenCode service descriptor (`service.json`; highest precedence) |
 | `OPENCODE_CONFIG_CONTENT` | Inline OpenCode config JSON passed to `opencode serve`; the serve tool bridge merges its MCP server and agent into it and never replaces your value. A value that is not a JSON object disables the bridge for that run, and the prompt-tag tool fallback applies |
+| `OPENCODE_PATH` | Explicit path to the `opencode` executable for the `opencode` client harness |
 | `OPENBRIDGE_NO_UI=1`, `NO_COLOR` | Disable the animated preflight / ANSI colors |
 | `OPENBRIDGE_COLOR_DEPTH` | Force ANSI color depth: `4` (16-color), `8` (256-color), or `24` (TrueColor); aliases `16`, `256`, `truecolor`; ignored when `NO_COLOR` is set |
 | `CLAUDE_PATH` | Explicit path to the `claude` executable |
