@@ -137,6 +137,17 @@ request to an OpenAI-compatible chat-completions request:
   as `SERVE_PERMISSION_REJECTED`.
 - **Thinking text.** `think` tags in model output are stripped, including when a
   tag is split across stream chunks.
+- **Translation fidelity.** `tool_choice` object forms map explicitly
+  (`{type:"none"}` to `none`, `any` to `required`, `tool` to a function call);
+  unknown object types fail with `400` instead of falling back to `auto`.
+  `disable_parallel_tool_use: true` becomes `parallel_tool_calls: false`.
+  Prior-turn `thinking` blocks are forwarded in `reasoning_content`, while
+  `redacted_thinking` degrades to an explicit `[redacted_thinking]` marker;
+  upstream `reasoning`/`reasoning_content` returns as a separate Anthropic
+  `thinking` block, never visible assistant text. Images inside `tool_result`
+  stay `image_url` parts (falling back to `[image]` only when the source cannot
+  be encoded), and legacy `function_call` responses synthesize a `tool_use`
+  block so `stop_reason: "tool_use"` always has a matching block.
 - **Responses.** Non-streaming upstream responses are converted to Anthropic
   JSON; streaming responses are converted to Anthropic SSE. A complete stream
   always ends with `message_stop`, including the final content delta.
