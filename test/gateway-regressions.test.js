@@ -2052,6 +2052,50 @@ test('Auto Mode warning respects setQuiet(true) on stderr while still logging vi
   assert.equal(warns.length, 0, 'stderr warn suppressed when interactive TUI owns terminal');
 });
 
+test('serve warns once per model about unsupported effort and thinking settings', async (t) => {
+  const logs = [];
+  const warns = [];
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { integrationID: 'opencode', viaServe: true }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: async () => ({ text: 'ok' }),
+    logger: (m) => logs.push(m),
+    warn: (m) => warns.push(m),
+  });
+  t.after(() => proxy.close());
+
+  const send = async (model, settings) => {
+    const res = await request(proxy.port, {
+      body: {
+        model,
+        max_tokens: 16,
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ name: 'lookup', input_schema: { type: 'object' } }],
+        ...settings,
+      },
+    });
+    assert.equal(res.status, 200);
+  };
+  const first = 'claude-code/opencode/iceman-free';
+  await send(first, { output_config: { format: { type: 'json_schema' } } });
+  const warnings = () => logs.filter((m) => m.includes('effort') && m.includes('thinking'));
+  assert.equal(warnings().length, 0);
+  await send(first, { tools: [], output_config: { effort: 'high' } });
+  assert.equal(warnings().length, 1);
+  assert.equal(warns.length, 0);
+  await send(first, { output_config: { effort: 'high' } });
+  await send(first, { thinking: { type: 'adaptive' } });
+  assert.equal(warns.length, 1);
+  assert.match(warns[0], /opencode serve.*iceman-free.*effort.*thinking/);
+
+  proxy.setQuiet(true);
+  await send('claude-code/opencode/big-pickle', { thinking: { type: 'enabled', budget_tokens: 4096 } });
+  assert.equal(warns.length, 1);
+  assert.equal(warnings().length, 2);
+  assert.match(warnings()[1], /big-pickle/);
+});
+
 test('native Anthropic Claude relay emits zero Auto Mode warnings', async (t) => {
   const logs = [];
   const warns = [];

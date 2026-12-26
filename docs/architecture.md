@@ -173,6 +173,10 @@ For each request the proxy decides between:
    containing the bounded full conversation history, system instructions and
    (on the prompt-tag fallback) client tool definitions, auto-rejects unexpected
    OpenCode built-in tool permissions, and polls the terminal `idle` state.
+   The proxy logs a warning once per provider and model when a
+   request sets `output_config.effort` or `thinking`. The session uses
+   OpenCode's reasoning defaults. Only foreground requests can trigger a
+   terminal warning, and quiet mode suppresses it.
    Long prompts keep the newest user turn and capped instruction reminders;
    trailing system entries become separate capped reminders and oversized tool
    descriptions/schemas degrade before the user instruction is clipped.
