@@ -620,6 +620,9 @@ client ──► ingress route ──► canonical request ──► backend ─
 - **`src/backends/`** finds providers. HTTP backends are called directly. CLI
   backends (`claude-cli`, `codex`, `agy`) run the user's signed-in CLI as a model.
 - **`src/clients/`** sets each client's environment and arguments for one launch.
+  OpenCode accepts `--print-logs` and `--log-level` before `run`. A client-side
+  model override (including `-mVALUE` for OpenCode, Codex and Gemini) takes
+  precedence over the model OpenBridge would inject.
   It does not edit the client's own config files.
 
 Rules the CLI backends rely on:

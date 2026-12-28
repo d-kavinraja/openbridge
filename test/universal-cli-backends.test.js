@@ -795,3 +795,25 @@ test('a background auth failure never writes over the running client', async (t)
   assert.match(out, /client saw (401|502)/);
   assert.equal(err, '');
 });
+
+test('only clients with a short model option treat glued -m as an override', () => {
+  const opts = { model: 'auto', explicitModel: true };
+  for (const name of ['codex', 'gemini', 'opencode']) {
+    const prefix = name === 'opencode' ? ['run'] : [];
+    const args = [...prefix, '-mcustom', 'hello'];
+    assert.deepEqual(resolveClientAdapter(name).buildArgs({ ...opts, args }), args);
+  }
+  const args = ['-m', 'message'];
+  assert.deepEqual(resolveClientAdapter('aider').buildArgs({ ...opts, args }), ['--model', 'openai/auto', ...args]);
+});
+
+test('OpenCode inserts run options after global flags, never inside a prompt', () => {
+  const client = resolveClientAdapter('opencode');
+  const build = (args) => client.buildArgs({ args, model: 'x', explicitModel: true, majorVersion: 2 });
+  const prefix = ['--print-logs', '--log-level', 'DEBUG', 'run'];
+  assert.deepEqual(build([...prefix, '--continue']), [...prefix, '--standalone', '-m', 'openbridge/x', '--continue']);
+  assert.deepEqual(build(['--log-level=INFO', 'run', '-muser']), ['--log-level=INFO', 'run', '--standalone', '-muser']);
+  assert.deepEqual(build(['--print-logs', 'models', 'run']), ['--print-logs', 'models', 'run']);
+  assert.deepEqual(build(['--', 'run']), ['--standalone', '--', 'run']);
+  assert.deepEqual(build(['run', '--', '-mtext']), ['run', '--standalone', '-m', 'openbridge/x', '--', '-mtext']);
+});
