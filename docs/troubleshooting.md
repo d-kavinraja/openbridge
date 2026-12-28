@@ -494,6 +494,7 @@ and configuration are untouched.
 | Message | What to do |
 | --- | --- |
 | `<name> CLI has reached its usage limit` | Wait for the plan's reset, or choose another `--source`. |
+| `<name> CLI has no remaining credit` | Add credit or update billing for that CLI, or choose another `--source`. |
 | `<name> CLI is not signed in` | Run that CLI once on its own and sign in. |
 | `<name> CLI does not support the options that keep its own tools off` | Update that CLI. OpenBridge will not run it without them. |
 | `prompt is too long` | Compact or start a new chat. AGY as the client cannot be told the model's limit, so it does not compact by itself. |

@@ -69,6 +69,10 @@ export function classifyCliFailure(id, message, signalled = false) {
     // Account limits last hours, so client retries would only spawn more CLIs.
     return Object.assign(fail(429, 'has reached its usage limit. Wait for the reset or pick another provider.'), { retryable: false });
   }
+  if (/credit balance|insufficient (?:credits?|funds)|out of credits?|payment required|billing|spend(?:ing)? limit/i.test(message)) {
+    // Billing failures will not clear during a client retry loop; surface them once.
+    return Object.assign(fail(402, 'has no remaining credit. Check billing or pick another provider.'), { retryable: false });
+  }
   if (/invalid model selection|model is not supported|unknown model|model .*not (recognized|found)|issue with the selected model/i.test(message)) {
     return fail(400, 'rejected the selected model');
   }
