@@ -651,6 +651,8 @@ client ──► ingress route ──► canonical request ──► backend ─
   For Gemini function responses without IDs, the adapter matches unused calls
   from the latest model turn by function name, in call order. Within a response turn, each
   explicit ID takes precedence so parallel calls stay distinct across protocols.
+  Gemini streams keep each thought signature on the corresponding thinking
+  or function-call part, including calls flushed at the end of a stream.
 - **`src/backends/`** finds providers. HTTP backends are called directly. CLI
   backends (`claude-cli`, `codex`, `agy`) run the user's signed-in CLI as a model.
 - **`src/clients/`** sets each client's environment and arguments for one launch.

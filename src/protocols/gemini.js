@@ -336,6 +336,11 @@ export function createGeminiStreamEmitter(writeChunk, { model = 'unknown' } = {}
     writeChunk(formatNamedSse(null, body));
   };
 
+  const sendCall = entry => sendParts([{
+    functionCall: { name: entry.name, args: safeParseJsonObject(entry.argsText) },
+    ...(entry.thoughtSignature ? { thoughtSignature: entry.thoughtSignature } : {}),
+  }]);
+
   return {
     emit(ev) {
       if (finished || !ev) return;
@@ -343,7 +348,7 @@ export function createGeminiStreamEmitter(writeChunk, { model = 'unknown' } = {}
         if (ev.usage) lastUsage = { ...lastUsage, ...normalizeCanonicalUsage(ev.usage) };
       } else if (ev.type === 'thinking_delta') {
         if (!ev.text) return;
-        sendParts([{ text: ev.text, thought: true }]);
+        sendParts([{ text: ev.text, thought: true, ...(ev.thoughtSignature ? { thoughtSignature: ev.thoughtSignature } : {}) }]);
       } else if (ev.type === 'text_delta') {
         if (!ev.text) return;
         sendParts([{ text: ev.text }]);
@@ -351,6 +356,7 @@ export function createGeminiStreamEmitter(writeChunk, { model = 'unknown' } = {}
         pendingTools.set(ev.id || ev.index, {
           name: ev.name || 'tool',
           argsText: '',
+          thoughtSignature: ev.thoughtSignature,
         });
       } else if (ev.type === 'tool_use_delta') {
         const entry = pendingTools.get(ev.id || ev.index);
@@ -360,14 +366,14 @@ export function createGeminiStreamEmitter(writeChunk, { model = 'unknown' } = {}
         const entry = pendingTools.get(key);
         if (entry) {
           pendingTools.delete(key);
-          sendParts([{ functionCall: { name: entry.name, args: safeParseJsonObject(entry.argsText) } }]);
+          sendCall(entry);
         }
       } else if (ev.type === 'usage') {
         lastUsage = { ...lastUsage, ...normalizeCanonicalUsage(ev.usage) };
       } else if (ev.type === 'done') {
         if (ev.usage) lastUsage = { ...lastUsage, ...normalizeCanonicalUsage(ev.usage) };
         for (const entry of pendingTools.values()) {
-          sendParts([{ functionCall: { name: entry.name, args: safeParseJsonObject(entry.argsText) } }]);
+          sendCall(entry);
         }
         pendingTools.clear();
         finished = true;
@@ -421,7 +427,10 @@ export async function parseGeminiStreamToCanonical(readable, onEvent, { signal =
           const idx = fcCounter++;
           const id = normalizeToolCallId(p.functionCall.id || `${p.functionCall.name}_${idx}`, 'gemini', idx);
           stopReason = 'tool_use';
-          onEvent({ type: 'tool_use_start', index: idx, id, name: p.functionCall.name });
+          onEvent({
+            type: 'tool_use_start', index: idx, id, name: p.functionCall.name,
+            ...(p.thoughtSignature ? { thoughtSignature: p.thoughtSignature } : {}),
+          });
           onEvent({ type: 'tool_use_delta', index: idx, id, argumentsDelta: JSON.stringify(safeParseJsonObject(p.functionCall.args)) });
           onEvent({ type: 'tool_use_end', index: idx, id, name: p.functionCall.name });
         }
