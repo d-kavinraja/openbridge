@@ -164,3 +164,30 @@ test('AGY accepts native model labels while the client environment remains sessi
   const name = basename(process.execPath, extname(process.execPath));
   assert.equal(findExecutable(name, { env: { Path: dirname(process.execPath) }, platform: 'win32' }), process.execPath);
 });
+
+test('Gemini error frames fail streamed Responses without saving a partial turn', async () => {
+  const { dispatchUniversalRequest } = await import('../src/protocols/index.js');
+  const frame = value => 'data: ' + JSON.stringify(value) + '\r\n\r\n';
+  const partial = frame({ candidates: [{ content: { parts: [{ text: 'ação' }] } }] });
+  const failure = frame({ error: { code: 503, status: 'UNAVAILABLE', message: 'try later' } });
+  const stop = frame({ candidates: [{ finishReason: 'STOP' }] });
+  for (const wire of [failure, partial + failure, partial + failure + stop, failure + failure]) {
+    const chunks = [];
+    const writes = [];
+    const result = await dispatchUniversalRequest({
+      clientProtocol: 'openai-responses',
+      body: { input: 'test', stream: true },
+      route: { provider: 'local', modelId: 'demo' },
+      provider: { compat: 'gemini', baseUrl: 'https://example.invalid', token: 'local' },
+      stateStore: { set: (...args) => writes.push(args) },
+      res: { writeHead() {}, write: chunk => chunks.push(chunk), end() {} },
+      fetchImpl: async () => new Response(wire),
+    });
+    const events = chunks.join('').split(/\r?\n/).filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+    const terminal = events.filter(ev => ['response.completed', 'response.failed'].includes(ev.type));
+    assert.deepEqual(terminal.map(ev => ev.type), ['response.failed']);
+    assert.equal(events.at(-1).response.error.message, 'try later');
+    assert.equal(result.ok, false);
+    assert.equal(writes.length, 0);
+  }
+});

@@ -386,15 +386,26 @@ export async function parseGeminiStreamToCanonical(readable, onEvent, { signal =
   let usage = normalizeCanonicalUsage(null);
   let stopReason = 'end_turn';
   let fcCounter = 0;
+  let failed = false;
 
   await consumeSseStream(
     readable,
     ({ data }) => {
-      if (!data || data === '[DONE]') return;
+      if (failed || !data || data === '[DONE]') return;
       let parsed;
       try {
         parsed = JSON.parse(data);
       } catch {
+        return;
+      }
+      if (parsed?.error) {
+        failed = true;
+        const message = typeof parsed.error === 'string' ? parsed.error : parsed.error.message;
+        onEvent({
+          type: 'error',
+          errorType: 'api_error',
+          message: typeof message === 'string' && message ? message : 'Gemini stream error',
+        });
         return;
       }
       if (!started) {
@@ -433,5 +444,5 @@ export async function parseGeminiStreamToCanonical(readable, onEvent, { signal =
     { signal },
   );
 
-  onEvent({ type: 'done', stopReason, usage });
+  if (!failed) onEvent({ type: 'done', stopReason, usage });
 }
