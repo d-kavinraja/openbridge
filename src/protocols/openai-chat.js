@@ -404,7 +404,7 @@ export async function parseOpenaiChatStreamToCanonical(readable, onEvent, { sign
   const tools = new Map();
   let started = false;
   let usage = normalizeCanonicalUsage(null);
-  let stopReason = 'end_turn';
+  let stopReason = null;
   let sawDone = false;
 
   await consumeSseStream(
@@ -417,7 +417,7 @@ export async function parseOpenaiChatStreamToCanonical(readable, onEvent, { sign
           onEvent({ type: 'tool_use_end', index: t.index, id: t.id, name: t.name });
         }
         tools.clear();
-        onEvent({ type: 'done', stopReason, usage });
+        onEvent({ type: 'done', stopReason: stopReason || 'end_turn', usage });
         return;
       }
       let parsed;
@@ -490,7 +490,12 @@ export async function parseOpenaiChatStreamToCanonical(readable, onEvent, { sign
     { signal },
   );
 
-  if (!sawDone) {
+  if (!sawDone && !signal?.aborted) {
+    // Some providers omit [DONE] after finish_reason. A bare EOF is not a finish.
+    if (!stopReason) {
+      onEvent({ type: 'error', errorType: 'api_error', message: 'OpenAI Chat stream ended without a terminal event' });
+      return;
+    }
     for (const t of tools.values()) {
       onEvent({ type: 'tool_use_end', index: t.index, id: t.id, name: t.name });
     }
