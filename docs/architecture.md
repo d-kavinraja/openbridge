@@ -667,9 +667,10 @@ client ──► ingress route ──► canonical request ──► backend ─
   In streaming Responses output, Chat `length` and Gemini `MAX_TOKENS` produce
   `response.incomplete` with reason `max_output_tokens`. Gemini `SAFETY` maps
   to the same event with reason `content_filter`.
-  A Gemini SSE frame with a top-level error ends the translated turn as a failure.
-  Responses clients receive one `response.failed` and the partial turn is not
-  stored for continuation, even if a later frame carries a finish reason.
+  A top-level error in a Gemini or OpenAI Chat SSE frame ends the translated
+  turn as a failure. Responses clients receive one `response.failed` and the
+  partial turn is not stored for continuation, even if a finish reason or
+  `[DONE]` follows.
   For Gemini function responses without IDs, the adapter matches unused calls
   from the latest model turn by function name, in call order. Within a response turn, each
   explicit ID takes precedence so parallel calls stay distinct across protocols.

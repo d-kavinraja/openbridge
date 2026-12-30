@@ -410,7 +410,7 @@ export async function parseOpenaiChatStreamToCanonical(readable, onEvent, { sign
   await consumeSseStream(
     readable,
     ({ data }) => {
-      if (!data) return;
+      if (sawDone || !data) return;
       if (data === '[DONE]') {
         sawDone = true;
         for (const t of tools.values()) {
@@ -424,6 +424,16 @@ export async function parseOpenaiChatStreamToCanonical(readable, onEvent, { sign
       try {
         parsed = JSON.parse(data);
       } catch {
+        return;
+      }
+      if (parsed?.error) {
+        sawDone = true;
+        const message = typeof parsed.error === 'string' ? parsed.error : parsed.error.message;
+        onEvent({
+          type: 'error',
+          errorType: 'api_error',
+          message: typeof message === 'string' && message ? message : 'OpenAI Chat stream error',
+        });
         return;
       }
       if (!started) {
