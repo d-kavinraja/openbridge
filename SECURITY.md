@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.2.x | Yes |
-| < 0.2 | No |
+| 0.3.x | Yes |
+| < 0.3 | No |
 
 OpenBridge is pre-1.0. Security fixes land on the latest release line.
 
@@ -150,6 +150,6 @@ Release tarballs are built from tagged commits by the release workflow and
 attached to GitHub Releases. npm registry publishing is currently disabled, so
 releases are distributed through GitHub Releases and the repository only. The
 tarball contains only `bin/`, `src/`, `README.md`, `LICENSE`, and `package.json`;
-verify with `npm run pack:check`. Workflow actions currently use mutable version tags
-(e.g. `@v4`, `@v2`) rather than pinned commit SHAs, so releases are not yet
-supply-chain-hardened; action SHA pinning is tracked in issue #31.
+verify with `npm run pack:check`. Workflow actions are pinned to full commit
+SHAs with version comments, so releases are built with supply-chain-hardened
+action references.

@@ -12,12 +12,12 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startProxy } from '../src/proxy.js';
 import { createCanonicalRequest } from '../src/protocols/ir.js';
-import { PROTOCOLS, buildUpstreamRequest } from '../src/protocols/index.js';
+import { PROTOCOLS, buildUpstreamRequest, dispatchUniversalRequest } from '../src/protocols/index.js';
 import { buildClaudeArgs, invokeClaudeCliBackend } from '../src/backends/claude-cli.js';
 import { buildAgyInput, buildPrintArgs, invokePrintBackend, parsePrintOutput, parseToolReply, splitByBytes } from '../src/backends/print-cli.js';
 import { classifyCliFailure, createLimiter } from '../src/backends/subprocess.js';
 import { clampEffort, parseSupportedEfforts } from '../src/protocols/effort.js';
-import { resolveClientAdapter } from '../src/clients/index.js';
+import { buildCodexModelCatalog, resolveClientAdapter } from '../src/clients/index.js';
 
 const ask = (text = 'hi', extra = {}) => createCanonicalRequest({
   messages: [{ role: 'user', content: [{ type: 'text', text }] }], ...extra,
@@ -79,6 +79,59 @@ test('inner CLIs run in a private directory that is removed afterwards', async (
   assert.ok(seen.existed);
   assert.equal(existsSync(seen.cwd), false);
   assert.match(JSON.parse(seen.stdin).message.content, /hello/);
+});
+
+test('claude-cli backend restates the client working directory at the prompt end (#240)', async () => {
+  const seen = {};
+  const spawnImpl = fakeCli((child) => {
+    finish(child, [{ type: 'assistant', message: { content: [{ type: 'text', text: 'done' }] } }]);
+  }, seen);
+  const res = await invokeClaudeCliBackend({ request: ask('hello'), spawnImpl, clientCwd: '/real/project' });
+  assert.equal(res.content[0].text, 'done');
+  assert.notEqual(seen.cwd, '/real/project', 'the throwaway cwd isolation stays');
+  assert.ok(seen.stdin.trimEnd().endsWith('The client\'s real working directory is /real/project. Transcript and tool paths are relative to it; ignore any other working directory stated after this prompt.'));
+});
+
+test('claude-cli backend reuses a stable temp directory per session (#239)', async () => {
+  const cwds = [];
+  const spawnImpl = fakeCli((child) => {
+    finish(child, [{ type: 'assistant', message: { content: [{ type: 'text', text: 'done' }] } }]);
+  }, {});
+  // fakeCli records options on `seen`; capture cwd through a wrapping spawn.
+  const capturingSpawn = (binary, args, options) => { cwds.push(options.cwd); return spawnImpl(binary, args, options); };
+  await invokeClaudeCliBackend({ request: ask('one'), spawnImpl: capturingSpawn, sessionId: 'sess-stable-1' });
+  await invokeClaudeCliBackend({ request: ask('two'), spawnImpl: capturingSpawn, sessionId: 'sess-stable-1' });
+  await invokeClaudeCliBackend({ request: ask('three'), spawnImpl: capturingSpawn, sessionId: 'sess-stable-2' });
+  assert.equal(cwds[0], cwds[1], 'same session reuses the same backend directory so the prompt tail stays stable');
+  assert.notEqual(cwds[0], cwds[2], 'different sessions stay isolated');
+  assert.ok(existsSync(cwds[0]), 'stable session directory outlives a single turn');
+});
+
+test('dispatch forwards clientCwd and sessionId to subprocess backends (#239/#240)', async () => {
+  let captured = null;
+  const res = {
+    writableEnded: false,
+    writeHead() {},
+    write() { return true; },
+    end() { this.writableEnded = true; },
+  };
+  const outcome = await dispatchUniversalRequest({
+    clientProtocol: 'anthropic',
+    body: { model: 'claude-cli/haiku', stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
+    route: { provider: 'claude-cli', modelId: 'haiku' },
+    provider: {
+      invoke: async (opts) => {
+        captured = opts;
+        return { content: [{ type: 'text', text: 'ok' }], usage: { inputTokens: 1, outputTokens: 1 } };
+      },
+    },
+    res,
+    sessionId: 'sess-dispatch-1',
+    clientCwd: '/real/project',
+  });
+  assert.equal(outcome.ok, true);
+  assert.equal(captured.clientCwd, '/real/project');
+  assert.equal(captured.sessionId, 'sess-dispatch-1');
 });
 
 test('tool replies: prose, fences, parallel calls, nested braces, and lookalikes', () => {
@@ -727,6 +780,32 @@ test('clients are told the real context window', () => {
   const model = config.provider.openbridge.models['agy/x'];
   assert.equal(model.limit.context, 180000);
   assert.ok(model.variants.max);
+});
+
+test('codex model catalog covers claude-cli models so /model and apply_patch work (#242)', () => {
+  const models = [
+    { provider: 'claude-cli', modelId: 'haiku', id: 'claude-cli/haiku', name: 'Claude CLI (haiku)', context: 900000 },
+    { provider: 'claude-cli', modelId: 'sonnet', id: 'claude-cli/sonnet', name: 'Claude CLI (sonnet)', context: 900000 },
+    { provider: 'ollama', modelId: 'llama', id: 'ollama/llama', name: 'Llama', context: 128000 },
+  ];
+  const catalog = buildCodexModelCatalog(models, { model: 'claude-cli/claude-sonnet-5-6', contextTokens: 900000 });
+  assert.deepEqual(catalog.models.map((m) => m.slug), ['claude-cli/haiku', 'claude-cli/sonnet', 'claude-cli/claude-sonnet-5-6']);
+  const haiku = catalog.models[0];
+  assert.equal(haiku.context_window, 900000);
+  assert.equal(haiku.max_context_window, 900000);
+  assert.equal(haiku.supports_search_tool, false);
+  assert.equal(haiku.apply_patch_tool_type, 'freeform');
+  assert.ok(haiku.truncation_policy.limit > 0);
+
+  const codex = resolveClientAdapter('codex');
+  const args = codex.buildArgs({ args: [], model: 'claude-cli/haiku', port: 1, contextTokens: 900000, models, modelCatalogPath: '/tmp/ob-catalog/catalog.json' });
+  assert.ok(args.includes('model_catalog_json="/tmp/ob-catalog/catalog.json"'));
+  // A user-supplied catalog wins and is never duplicated.
+  const userArgs = codex.buildArgs({ args: ['-c', 'model_catalog_json="/mine.json"'], model: 'claude-cli/haiku', port: 1, contextTokens: 900000, models, modelCatalogPath: '/tmp/ob-catalog/catalog.json' });
+  assert.equal(userArgs.filter((a) => a.includes('model_catalog_json')).length, 1);
+  // No claude-cli models -> no catalog flag.
+  assert.deepEqual(buildCodexModelCatalog([], {}), { models: [] });
+  assert.ok(!codex.buildArgs({ args: [], model: 'ollama/llama', port: 1, contextTokens: 128000, models: [models[2]], modelCatalogPath: '/tmp/x.json' }).some((a) => a.includes('model_catalog_json')));
 });
 
 test('--effort is validated and accepted before any client', async () => {

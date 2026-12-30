@@ -557,6 +557,9 @@ and defaults to 3. The script rejects unknown options before launching clients.
 | `OPENBRIDGE_BODY_IDLE_TIMEOUT_MS` | Maximum wait for the first or next request body bytes on messages and token counting (default 30000 ms); a stall returns HTTP 408 and closes the connection |
 | `OPENBRIDGE_UPSTREAM_TIMEOUT_MS` | Direct provider deadline through response headers, or through the entire response for non-streaming calls (default 900000 ms) |
 | `OPENBRIDGE_STREAM_IDLE_TIMEOUT_MS` | Maximum gap before the first or next direct SSE bytes, including heartbeats (default 900000 ms); active streams have no total duration limit |
+| `OPENBRIDGE_MAX_ATTEMPTS` | Total route attempts per request, including failover on retryable direct-route failures (429/529/5xx and network errors; serve-lane failures keep their existing lane semantics) after credential/model-missing failures (default 4) |
+| `OPENBRIDGE_RETRY_BASE_MS` | Failover backoff base in ms before the next candidate route, doubling per attempt (default 250) |
+| `OPENBRIDGE_RETRY_MAX_MS` | Cap in ms for failover backoff and honored `Retry-After` delays (default 5000) |
 | `OPENBRIDGE_CONTEXT_RESERVE_TOKENS` | Pre-flight context overflow guard reserve in tokens (default relative to the model window: 5% clamped to 512–33000; use `0` to disable the reserve) |
 | `OPENBRIDGE_CONTEXT_GUARD=0` | Disable the pre-flight context overflow guard entirely (default enabled; known limits are blocked at the effective budget `limit - reserve`, which is reported in the error) |
 | `OPENBRIDGE_CONTEXT_OWN_WINDOW=1` | Use the launch model's own live context window for unpinned launches instead of the provider usable-floor heuristic; per-model switching warnings still apply. When the safe default is narrower than the model's own window, startup prints a tip with `openbridge -m <provider>/<model> claude` and this opt-in |
@@ -822,7 +825,7 @@ Only `bin/`, `src/`, `README.md`, `LICENSE`, and `package.json` ship in the
 tarball attached to GitHub Releases. The release workflow creates the GitHub
 Release with that tarball; npm registry publishing is currently disabled. See
 [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR, and
-[docs/verification.md](docs/verification.md) for the current verification
+Run `npm test` and `npm run pack:check` for the current verification
 snapshot (suite counts, pack contents, and functional coverage).
 
 ## Contributors

@@ -1440,7 +1440,9 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
 
   const flushToolBlocks = (complete) => {
     for (const tb of toolBlocks.values()) {
-      if (complete && !tb.closed) emitTool(tb);
+      // On a truncated/length finish, still emit tools whose JSON arrived
+      // complete; only repaired partial arguments are dropped.
+      if (!tb.closed && (complete || isCompleteJsonText(tb.rawArgs))) emitTool(tb);
       if (tb.followingText) {
         emitText(tb.followingText);
         closeText();
@@ -1647,7 +1649,9 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
       if (thinkRest) emitThinking(thinkRest);
       closeThinking();
       const hadTools = toolBlocks.size > 0 || liveToolCount > 0;
-      flushToolBlocks(true);
+      // A length-truncated stream must not repair partial tool JSON into an
+      // executable tool_use block; the max_tokens stop reason already maps.
+      flushToolBlocks(finishReason !== 'length');
 
       if (!started) {
         ensureStarted();
@@ -1773,7 +1777,9 @@ export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = 
   }
   await drain();
 
-  const complete = done || sink.sawTerminal();
+  // Under requireFinish, a bare [DONE] is not proof of completion: only an
+  // explicit finish_reason (sawTerminal) counts. `done` still ends the read.
+  const complete = requireFinish ? sink.sawTerminal() : (done || sink.sawTerminal());
   if (requireFinish && !complete) {
     return { complete: false, ...sink.finishPartial() };
   }
@@ -2018,6 +2024,8 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
       message: withFreeTierHint(redactErrorText(message), text),
       headers: Object.keys(nativeHeaders).length ? nativeHeaders : undefined,
       authFailure: (up.status === 401 || up.status === 403) && !quotaRefusal,
+      quotaRefusal,
+      retryAfterMs: parseRetryAfterMs(retryAfter),
     };
   }
 
@@ -2121,6 +2129,17 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
   } finally {
     timeout.signal.removeEventListener('abort', cancelReader);
     timeout.settled();
+    // A native stream that ended early (no message_stop, not already failed)
+    // must not look complete to the client: append an explicit error frame.
+    // The verdict returned below is unchanged; recovery is impossible
+    // post-commit, so no retry happens here.
+    if (isSseResponse && !sawStop && !downstreamSignal?.aborted && !timeout.signal.aborted && !res.destroyed && !res.writableEnded) {
+      try {
+        if (sseRemainder) res.write('\n\n');
+        res.write('event: error\ndata: {"type":"error","error":{"type":"api_error","message":"OpenBridge: native response ended early"}}\n\n');
+        res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+      } catch { /* downstream already gone */ }
+    }
     if (!res.writableEnded && !res.destroyed) res.end();
   }
   if (downstreamSignal?.aborted) return { ok: false, downstreamAborted: true };
@@ -2392,6 +2411,9 @@ function resolveRequestLimits(opts = {}) {
       DEFAULT_MAX_BODY_BYTES,
     maxImageBytes: positiveInt(opts.maxImageBytes) ?? DEFAULT_MAX_IMAGE_BYTES,
     maxImagesPerRequest: positiveInt(opts.maxImagesPerRequest) ?? DEFAULT_MAX_IMAGES_PER_REQUEST,
+    maxAttempts: positiveInt(opts.maxAttempts) ?? positiveInt(env?.OPENBRIDGE_MAX_ATTEMPTS) ?? 4,
+    retryBaseMs: timerMs(opts.retryBaseMs) ?? timerMs(env.OPENBRIDGE_RETRY_BASE_MS) ?? 250,
+    retryMaxMs: timerMs(opts.retryMaxMs) ?? timerMs(env.OPENBRIDGE_RETRY_MAX_MS) ?? 5000,
   };
 }
 
@@ -2851,6 +2873,8 @@ async function handleRequest(req, res, opts, log) {
         signal: controller.signal,
         log,
         onRetry: attemptTrace?.retry,
+        sessionId: resolveRequestSessionId(body, opts, req) || (typeof body?.prompt_cache_key === 'string' ? body.prompt_cache_key : null),
+        clientCwd: opts.clientCwd || process.cwd(),
       });
       attemptTrace?.done(outcome);
     } catch (err) {
@@ -3123,6 +3147,21 @@ export function isAliasRequest(requestedModel, rawModel, canonicalModel, default
 /** Should a provider retry/mark credential invalid on 401/403? */
 function isCredentialRejected(status) {
   return status === 401 || status === 403;
+}
+
+/**
+ * Whether a failed attempt outcome is transient and may fail over to the
+ * next candidate route (#9). Pre-commit only: once bytes are sent there is
+ * nothing safe to fail over. Hard quota refusals stay terminal (the client
+ * was told not to retry), and credential failures keep their own branch.
+ */
+export function isRetryableFailure(outcome) {
+  if (!outcome || outcome.ok || outcome.downstreamAborted) return false;
+  if (outcome.committed || outcome.headersSent) return false;
+  if (outcome.quotaRefusal === true || outcome.retryable === false) return false;
+  if (outcome.authFailure) return false;
+  const status = outcome.status;
+  return status === 429 || status === 529 || (status >= 500 && status <= 599);
 }
 
 export function routeIsFreeOpencode(providerId, modelId, provider) {
@@ -3398,6 +3437,8 @@ async function attemptRoute({
       message: withFreeTierHint(redactErrorText(message), text),
       headers: Object.keys(quotaHeaders).length ? quotaHeaders : undefined,
       authFailure: isCredentialRejected(up.status) && !quotaRefusal,
+      quotaRefusal,
+      retryAfterMs: parseRetryAfterMs(retryAfter),
     };
   }
 
@@ -3430,7 +3471,7 @@ async function attemptRoute({
         writeEvent,
         log,
         wantsStream: true,
-        sanitizeThink: false,
+        sanitizeThink: provider?.sanitizeThink === true,
         bufferForBackground: isBackground,
         signal: timeout.signal,
         downstreamSignal,
@@ -3476,6 +3517,7 @@ async function attemptRoute({
   if (json?.error || !json?.choices?.[0]?.message) {
     return { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: upstream returned no valid chat completion' };
   }
+  if (provider?.sanitizeThink === true) json = sanitizeOpenaiLike(json);
   if (beforeResponse) await beforeResponse();
   const anth = openaiToAnthropic(json, resolveModel(json.model), body);
   res.writeHead(200, JSON_HDR);
@@ -3600,13 +3642,14 @@ export function resolveSafeBackgroundRoute({ defaultRoute, haikuRoute, requested
 }
 
 /** Pick a provider/model failover target for a background/alias 401/403. */
-async function selectFailoverRoute({ requestedRoute, defaultRoute, haikuRoute, providers, invalidProviders, catalog, sessionId, opts, log }) {
+async function selectFailoverRoute({ requestedRoute, defaultRoute, haikuRoute, providers, invalidProviders, catalog, sessionId, opts, log, tried = null }) {
   try {
     const sessionRef = sessionId ? await lookupSessionModelRef(sessionId, opts, { log }) : null;
     if (sessionRef) {
       const parsed = parseModelRef(sessionRef, { providers, defaultRoute, haikuRoute, aliasMap: catalog?.aliasMap });
       const sameAsCurrent = parsed && parsed.provider === requestedRoute.provider && parsed.modelId === requestedRoute.modelId;
-      if (parsed && !sameAsCurrent && providers.has(parsed.provider) && !isInvalidRoute(invalidProviders, parsed, null, { providers })) return parsed;
+      const alreadyTried = parsed && tried?.has(`${parsed.provider}/${parsed.modelId}`);
+      if (parsed && !sameAsCurrent && !alreadyTried && providers.has(parsed.provider) && !isInvalidRoute(invalidProviders, parsed, null, { providers })) return parsed;
     }
   } catch {
     /* best effort */
@@ -3634,6 +3677,7 @@ async function selectFailoverRoute({ requestedRoute, defaultRoute, haikuRoute, p
     const key = `${c.provider}/${c.modelId}`;
     if (seen.has(key) || isInvalidRoute(invalidProviders, c, null, { providers })) continue;
     seen.add(key);
+    if (tried?.has(key)) continue;
     if (c.provider === requestedRoute.provider && c.modelId === requestedRoute.modelId) continue;
     ordered.push(c);
   }
@@ -4125,6 +4169,9 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
         headers,
         authFailure: false,
         serveFailed: true,
+        // The serve lane already ran (and internally retried/recovered);
+        // outer failover after quota is the user's /model choice, not ours.
+        retryable: false,
       });
     }
     if (err && err.code === 'SERVE_TOOL_BLOCKED') {
@@ -4143,6 +4190,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
         headers: { 'x-should-retry': 'false' },
         authFailure: false,
         serveFailed: true,
+        retryable: false,
       });
     }
     if (err && err.code === 'SERVE_STALLED') {
@@ -4164,6 +4212,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
         headers: { 'x-should-retry': 'false' },
         authFailure: false,
         serveFailed: true,
+        retryable: false,
       });
     }
     if (err && err.code === 'SERVE_TIMEOUT') {
@@ -4177,6 +4226,9 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
         headers: { 'x-should-retry': 'true' },
         authFailure: false,
         serveFailed: true,
+        // A timed-out serve run may still be executing; never fail the same
+        // turn over to another provider behind its back.
+        retryable: false,
       });
     }
     const rawStatus = Number(err && err.errorStatus);
@@ -4201,6 +4253,9 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       headers,
       authFailure,
       serveFailed: true,
+      // Serve-lane generic failures already consumed inner lane retries;
+      // only auth/model-missing fail over from here (existing semantics).
+      retryable: false,
     });
   } finally {
     keepalive?.stop();
@@ -4208,10 +4263,9 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
   }
 }
 
-/** Did a raw SSE document contain an explicit terminal marker? */
+/** Did a raw SSE document contain an explicit finish_reason? ([DONE] alone is not terminal proof.) */
 function sseSawTerminal(raw) {
   for (const ev of parseSseEvents(raw)) {
-    if (ev.data === '[DONE]') return true;
     const choices = ev.data && ev.data.choices;
     if (Array.isArray(choices) && choices.some((c) => c && c.finish_reason)) return true;
   }
@@ -4488,6 +4542,10 @@ async function writeLaneResponse({ res, up, requestBody, resolveModel, writeEven
   } catch (err) {
     sendAnthropicError(res, 502, 'api_error', redactErrorText(`Upstream stream error: ${err.message}`));
     return { truncated: false };
+  }
+  if (isSse && !sseSawTerminal(raw)) {
+    sendAnthropicError(res, 502, 'api_error', 'OpenBridge: upstream stream ended without a finish reason');
+    return { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: upstream stream ended without a finish reason', truncated: false };
   }
   if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
   if (!json) {
@@ -4870,7 +4928,7 @@ async function handleMessages(req, res, opts, log) {
       }
     }
   };
-  for (let attempt = 0; attempt < 4; attempt += 1) {
+  for (let attempt = 0; attempt < (opts.maxAttempts || 4); attempt += 1) {
     if (downstreamSignal.aborted) return;
     const provider = providers.get(current.provider);
     if (!provider) break;
@@ -4903,6 +4961,8 @@ async function handleMessages(req, res, opts, log) {
         signal: downstreamSignal,
         log,
         onRetry: attemptTrace?.retry,
+        sessionId,
+        clientCwd: opts.clientCwd || process.cwd(),
       });
       outcome = uRes.aborted
         ? { downstreamAborted: true }
@@ -4981,7 +5041,8 @@ async function handleMessages(req, res, opts, log) {
       lastOutcome.status === 404 ||
       /model[_\s-]?not[_\s-]?found|unknown model|does not exist/i.test(`${lastOutcome.type || ''} ${lastOutcome.message || ''}`)
     );
-    if (!rejected && !modelMissing) break;
+    const retryable = isRetryableFailure(lastOutcome);
+    if (!rejected && !modelMissing && !retryable) break;
 
     if (rejected) {
       const ttlMs = resolveAuthInvalidationTtlMs(opts.authInvalidationTtlMs);
@@ -5002,10 +5063,26 @@ async function handleMessages(req, res, opts, log) {
       sessionId,
       opts,
       log,
+      tried,
     });
     if (!next) break;
+    if (retryable) {
+      // Bounded backoff before the next candidate; honor Retry-After capped
+      // by the configured maximum. Same-route retry stays with the inner
+      // lane retries — this loop only fails over between routes (#9).
+      const base = opts.retryBaseMs ?? 250;
+      const max = opts.retryMaxMs ?? 5000;
+      const delayMs = Math.min(lastOutcome.retryAfterMs ?? base * 2 ** attempt, max);
+      if (delayMs > 0 && !downstreamSignal.aborted) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, delayMs);
+          downstreamSignal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+      }
+      if (downstreamSignal.aborted) return;
+    }
     failoverReason = `${current.provider}:${lastOutcome.status || (modelMissing ? 404 : 401)}`;
-    req.openbridgeTrace?.failover(current, next, modelMissing ? 'model_missing' : 'credentials_rejected');
+    req.openbridgeTrace?.failover(current, next, modelMissing ? 'model_missing' : rejected ? 'credentials_rejected' : 'retryable_failure');
     failedOver = true;
     current = next;
   }
@@ -5119,6 +5196,7 @@ export function startProxy(opts) {
         integrationID: cfg.integrationID || null,
         viaServe: cfg.viaServe === true,
         live: cfg.live === true,
+        sanitizeThink: cfg.sanitizeThink === true,
         protocol: cfg.protocol || null,
         package: cfg.package || null,
         headers: cfg.headers && typeof cfg.headers === 'object' ? cfg.headers : {},
@@ -5144,6 +5222,7 @@ export function startProxy(opts) {
       authScheme,
       compat: allowNativeAnthropic ? 'anthropic' : 'openai',
       nativeAnthropic: allowNativeAnthropic,
+      sanitizeThink: opts?.sanitizeThink === true,
       label: providerLabel,
       freeModels: freeModels.size ? freeModels : undefined,
     });

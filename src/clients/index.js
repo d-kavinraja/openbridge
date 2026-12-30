@@ -88,6 +88,46 @@ export function buildOpencodeConfigContent({ existing = '', baseUrl, models = []
   });
 }
 
+/**
+ * Codex model catalog entries for models served by the claude-cli backend.
+ * Without a catalog Codex treats these models as unknown GPT-era defaults:
+ * they vanish from /model, apply_patch is missing, and tool output is cut
+ * far below the model's real limits (#242). Other providers are excluded:
+ * their per-model Codex semantics are unknown, and the scalar
+ * model_context_window fallback still applies to them.
+ */
+export function buildCodexModelCatalog(models = [], { model = null, contextTokens = null } = {}) {
+  const entries = [];
+  const seen = new Set();
+  const describe = (slug, name, context) => {
+    entries.push({
+      slug,
+      display_name: name || slug,
+      description: `${name || slug} via OpenBridge (claude-cli backend)`,
+      ...(context ? { context_window: context, max_context_window: context } : {}),
+      default_reasoning_level: 'medium',
+      supported_reasoning_levels: EFFORTS.map((effort) => ({ effort, description: `${effort[0].toUpperCase()}${effort.slice(1)} reasoning effort` })),
+      supports_parallel_tool_calls: true,
+      // The reporter's trial found `true` makes other tools disappear.
+      supports_search_tool: false,
+      input_modalities: ['text'],
+      apply_patch_tool_type: 'freeform',
+      truncation_policy: { mode: 'tokens', limit: 10000 },
+      visibility: 'list',
+      supported_in_api: true,
+    });
+    seen.add(slug);
+  };
+  for (const m of models || []) {
+    if (!m || m.provider !== 'claude-cli' || !m.modelId) continue;
+    const slug = `${m.provider}/${m.modelId}`;
+    if (!seen.has(slug)) describe(slug, m.name, m.context || contextTokens);
+  }
+  // The selected model may be one the discovered catalog doesn't list.
+  if (model && model.startsWith('claude-cli/') && !seen.has(model)) describe(model, model, contextTokens);
+  return { models: entries };
+}
+
 function hasFlag(args, names) {
   for (const a of args || []) {
     if (a === '--') break;
@@ -225,13 +265,19 @@ export const CLIENT_ADAPTERS = Object.freeze({
       OPENAI_BASE_URL: `http://127.0.0.1:${port}/v1`,
       OPENAI_API_KEY: token,
     }),
-    buildArgs: ({ args = [], model = null, explicitModel = false, port, contextTokens = null }) => {
+    buildArgs: ({ args = [], model = null, explicitModel = false, port, contextTokens = null, models = null, modelCatalogPath = null }) => {
+      const userCatalog = (args || []).some((a) => typeof a === 'string' && a.includes('model_catalog_json='));
+      const catalog = port && modelCatalogPath && !userCatalog
+        && buildCodexModelCatalog(models || [], { model, contextTokens }).models.length
+        ? ['-c', `model_catalog_json="${String(modelCatalogPath).replace(/\\/g, '/').replace(/"/g, '\\"')}"`]
+        : [];
       const config = port ? [
         '-c', 'model_provider="openbridge"',
         '-c', 'model_providers.openbridge.name="OpenBridge"',
         '-c', `model_providers.openbridge.base_url="http://127.0.0.1:${port}/v1"`,
         '-c', 'model_providers.openbridge.env_key="OPENAI_API_KEY"',
         '-c', 'model_providers.openbridge.wire_api="responses"',
+        ...catalog,
         ...(contextTokens ? ['-c', `model_context_window=${contextTokens}`] : []),
         // ChatGPT connectors add hundreds of tool schemas (600 KB on a real
         // account) to every request. `--enable apps` brings them back.

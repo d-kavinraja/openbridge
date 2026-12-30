@@ -92,6 +92,7 @@ import {
   extractClaudeSessionId,
   formatLaneFailure,
   isAliasRequest,
+  isRetryableFailure,
   isServeDeadError,
   modelFamily,
   normalizeModelId,
@@ -1230,6 +1231,7 @@ test('integration: SSE with truncated tool arguments is repaired, not fatal', as
 test('integration: SSE empty completion yields a well-formed empty assistant message', async (t) => {
   const upstream = await startServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n');
     res.write('data: [DONE]\n\n');
     res.end();
   });
@@ -9827,6 +9829,78 @@ test('session failover uses the saved session model after a 401', async (t) => {
   assert.deepEqual(hits, ['bad:m-bad', 'session:m-sess'], 'failover targets the session saved provider/model');
   const healed = remembered.filter((p) => p.provider === 'sessionp' && p.modelId === 'm-sess');
   assert.equal(healed.length, 1, 'the session pin is healed to the route that served the answer');
+});
+
+test('isRetryableFailure classifies only pre-commit transient failures (#9)', () => {
+  assert.equal(isRetryableFailure({ ok: false, status: 429 }), true);
+  assert.equal(isRetryableFailure({ ok: false, status: 529 }), true);
+  assert.equal(isRetryableFailure({ ok: false, status: 503 }), true);
+  assert.equal(isRetryableFailure({ ok: false, status: 502 }), true, 'fetch/network failures surface as 502');
+  assert.equal(isRetryableFailure({ ok: false, status: 429, quotaRefusal: true }), false, 'hard quota refusals stay terminal');
+  assert.equal(isRetryableFailure({ ok: false, status: 400 }), false);
+  assert.equal(isRetryableFailure({ ok: false, status: 401, authFailure: true }), false, 'credential failures keep their own branch');
+  assert.equal(isRetryableFailure({ ok: false, status: 404 }), false);
+  assert.equal(isRetryableFailure({ ok: true, status: 200 }), false);
+  assert.equal(isRetryableFailure({ ok: false, status: 503, committed: true }), false, 'never fail over after bytes are committed');
+  assert.equal(isRetryableFailure({ ok: false, status: 503, headersSent: true }), false);
+  assert.equal(isRetryableFailure({ ok: false, status: 503, downstreamAborted: true }), false);
+  assert.equal(isRetryableFailure({ ok: false, status: 503, retryable: false }), false);
+  assert.equal(isRetryableFailure(null), false);
+});
+
+test('plain 429 fails over to the next provider without invalidating it; hard quota 429 stays terminal (#9)', async (t) => {
+  const hits = [];
+  const startMock = async (handler) => {
+    const server = http.createServer(handler);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    return `http://127.0.0.1:${server.address().port}/v1`;
+  };
+  const okMock = async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const p = JSON.parse(raw);
+    hits.push(`good:${p.model}`);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: 'c1', model: p.model, choices: [{ index: 0, message: { role: 'assistant', content: 'recovered' }, finish_reason: 'stop' }], usage: {} }));
+  };
+  const limitedUrl = await startMock(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    hits.push(`limited:${JSON.parse(raw).model}`);
+    res.writeHead(429, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'slow down' } }));
+  });
+  const quotaUrl = await startMock(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    hits.push(`quota:${JSON.parse(raw).model}`);
+    res.writeHead(429, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'Free usage limit reached' } }));
+  });
+  const goodUrl = await startMock(okMock);
+  const proxy = await startProxy({
+    providers: new Map([
+      ['limitedp', { id: 'limitedp', baseUrl: limitedUrl, apiKey: 'k', compat: 'openai' }],
+      ['quotap', { id: 'quotap', baseUrl: quotaUrl, apiKey: 'k', compat: 'openai' }],
+      ['goodp', { id: 'goodp', baseUrl: goodUrl, apiKey: 'k', compat: 'openai' }],
+    ]),
+    defaultRoute: { provider: 'goodp', modelId: 'm-good' },
+    haikuRoute: { provider: 'goodp', modelId: 'm-good' },
+    models: [{ id: 'limitedp/m-limited' }, { id: 'quotap/m-quota' }, { id: 'goodp/m-good' }],
+  });
+  t.after(async () => { await proxy.close(); });
+  const post = (model) => fetch(`http://127.0.0.1:${proxy.port}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model, stream: false, max_tokens: 8, tools: [{ name: 't', input_schema: { type: 'object' } }], messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  const res = await post('claude-code/limitedp/m-limited');
+  assert.equal(res.status, 200, await res.clone().text());
+  assert.deepEqual(hits, ['limited:m-limited', 'good:m-good'], 'plain 429 fails over to the default route');
+  const quotaRes = await post('claude-code/quotap/m-quota');
+  assert.equal(quotaRes.status, 429);
+  assert.deepEqual(hits, ['limited:m-limited', 'good:m-good', 'quota:m-quota'], 'hard quota refusal does not fail over');
 });
 
 test('an explicit known-provider model request bypasses a stored session pin', async (t) => {

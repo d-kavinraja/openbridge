@@ -122,6 +122,65 @@ export function parseServeToolArguments(value) {
   return input;
 }
 
+/** Stable JSON encoding for tool inputs: object key order is normalized. */
+export function stableStringifyToolInput(value) {
+  const seen = new Set();
+  const encode = (entry) => {
+    if (typeof entry === 'bigint') return JSON.stringify(`${entry}n`);
+    if (entry === null || typeof entry !== 'object') {
+      if (typeof entry === 'number' && !Number.isFinite(entry)) return 'null';
+      return JSON.stringify(entry) ?? 'null';
+    }
+    if (seen.has(entry)) return '"[cycle]"';
+    seen.add(entry);
+    try {
+      if (Array.isArray(entry)) return `[${entry.map((item) => encode(item)).join(',')}]`;
+      const parts = [];
+      for (const key of Object.keys(entry).sort()) {
+        if (entry[key] === undefined) continue;
+        parts.push(`${JSON.stringify(key)}:${encode(entry[key])}`);
+      }
+      return `{${parts.join(',')}}`;
+    } finally {
+      seen.delete(entry);
+    }
+  };
+  return encode(value);
+}
+
+/** Content identity of a logical tool call, independent of channel-assigned IDs. */
+export function serveToolCallKey(call) {
+  return `${String(call?.name || '')}\\u0000${stableStringifyToolInput(call?.input)}`;
+}
+
+/**
+ * Merge bridge-channel and prompt-tag-channel calls into one emission list.
+ * Bridge calls keep their order and IDs; a tag call is dropped when an
+ * unconsumed bridge call has the same content key (multiset semantics, so
+ * genuinely parallel identical calls are preserved).
+ */
+export function mergeServeToolCalls(primary = [], secondary = []) {
+  const counts = new Map();
+  const seenIds = new Set();
+  for (const call of primary) {
+    if (call?.id) seenIds.add(call.id);
+    const key = serveToolCallKey(call);
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const merged = [...primary];
+  for (const call of secondary) {
+    if (call?.id && seenIds.has(call.id)) continue;
+    const key = serveToolCallKey(call);
+    const remaining = counts.get(key) || 0;
+    if (remaining > 0) {
+      counts.set(key, remaining - 1);
+      continue;
+    }
+    merged.push(call);
+  }
+  return merged;
+}
+
 /** Deep-merge two plain objects (arrays and scalars in `extra` win). */
 function mergeConfig(base, extra) {
   if (!isPlainObject(base)) return extra;
@@ -213,6 +272,13 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
     const lower = name.toLowerCase();
     for (const tool of session.tools.values()) {
       if (tool.name.toLowerCase() === lower) return tool;
+    }
+    // Match the tag lane: tolerate an `openbridge_`/`openbridge-` prefix.
+    const stripped = lower.replace(/^openbridge[_:-]/, '');
+    if (stripped !== lower) {
+      for (const tool of session.tools.values()) {
+        if (tool.name.toLowerCase() === stripped) return tool;
+      }
     }
     return null;
   };

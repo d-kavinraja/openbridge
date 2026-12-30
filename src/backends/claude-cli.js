@@ -7,8 +7,8 @@
 // `tool_use` blocks returned to the outer harness.
 
 import http from 'node:http';
-import { randomUUID } from 'node:crypto';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSafe } from '../spawn.js';
@@ -29,7 +29,7 @@ const INNER_SYSTEM_PROMPT = [
   'You are the model behind another coding client.',
   'The message is a transcript that includes the client\'s own system instructions; follow them and continue as the assistant.',
   'The mcp__openbridge__ tools belong to that client: call them directly when needed, and it will run them and send back the results.',
-  'You run in an empty throwaway directory. Ignore any working directory, platform or date you are told about outside the transcript: only the transcript describes the client\'s machine.',
+  'You run in an empty throwaway directory. Ignore any working directory, platform or date you are told about outside the transcript — except a real working directory restated at the very end of the prompt in an [OpenBridge] note, which is authoritative for where the client\'s files live.',
   'Text such as [Tool call ...] in the transcript is history. Never write it yourself.',
 ].join(' ');
 
@@ -181,6 +181,67 @@ function startSingleTurnMcpBridge(tools = []) {
   });
 }
 
+const MAX_STABLE_BACKEND_DIRS = 64;
+// Per-process salt: directory names must be stable within this process
+// (prompt-tail cache) but not predictable/guessable from a session id.
+const STABLE_DIR_SALT = randomUUID();
+let stableDirExitHookRegistered = false;
+const stableBackendDirs = new Map();
+
+function registerStableDirExitHook() {
+  if (stableDirExitHookRegistered) return;
+  stableDirExitHookRegistered = true;
+  process.once('exit', () => {
+    for (const entry of stableBackendDirs.values()) {
+      try { rmSync(entry.dir, { recursive: true, force: true }); } catch { /* already gone */ }
+    }
+    stableBackendDirs.clear();
+  });
+}
+
+/**
+ * Stable per-session backend directory (#239): the inner CLI appends its
+ * environment block (including this cwd) after the prompt, so a fresh
+ * random directory every turn busts the prompt cache tail. Entries are
+ * LRU-touched and refcounted: in-flight directories are never evicted.
+ * Returns { dir, first } — `first` means no other invoke of this session
+ * is currently running, so the caller may wipe contents written by an
+ * earlier turn (a persistent cwd must not resurrect turn-1 files or a
+ * planted CLAUDE.md as instructions on turn 2).
+ */
+function acquireStableBackendDir(sessionId) {
+  registerStableDirExitHook();
+  const key = String(sessionId);
+  const hit = stableBackendDirs.get(key);
+  if (hit) {
+    stableBackendDirs.delete(key);
+    hit.refs += 1;
+    stableBackendDirs.set(key, hit);
+    return { dir: hit.dir, first: hit.refs === 1 };
+  }
+  const tag = createHash('sha256').update(`${STABLE_DIR_SALT}:${key}`).digest('hex').slice(0, 16);
+  const dir = join(tmpdir(), `openbridge-claude-backend-${tag}`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  stableBackendDirs.set(key, { dir, refs: 1 });
+  while (stableBackendDirs.size > MAX_STABLE_BACKEND_DIRS) {
+    let evicted = false;
+    for (const [oldestKey, entry] of stableBackendDirs) {
+      if (entry.refs > 0) continue;
+      stableBackendDirs.delete(oldestKey);
+      try { rmSync(entry.dir, { recursive: true, force: true }); } catch { /* already gone */ }
+      evicted = true;
+      break;
+    }
+    if (!evicted) break;
+  }
+  return { dir, first: true };
+}
+
+function releaseStableBackendDir(sessionId) {
+  const entry = stableBackendDirs.get(String(sessionId));
+  if (entry) entry.refs = Math.max(0, entry.refs - 1);
+}
+
 /**
  * Invoke `claude -p` as a tool-intercepted backend and return a
  * CanonicalResponse. Supports injectable `spawnImpl` for hermetic testing.
@@ -194,11 +255,19 @@ export async function invokeClaudeCliBackend({
   timeoutMs = 600000,
   spawnImpl = spawnSafe,
   onText = null,
+  clientCwd = null,
+  sessionId = null,
 } = {}) {
   signal?.throwIfAborted();
   const bridge = await startSingleTurnMcpBridge(request?.toolChoice?.type === 'none' ? [] : request?.tools || []);
-  const tmpDir = join(tmpdir(), `openbridge-claude-backend-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-  const mcpConfigPath = join(tmpDir, 'mcp.json');
+  const stable = sessionId ? acquireStableBackendDir(sessionId) : null;
+  const tmpDir = stable?.dir || join(tmpdir(), `openbridge-claude-backend-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  if (stable?.first) {
+    // First in-flight invoke for this session this turn: wipe anything a
+    // previous turn left behind so it cannot leak into this turn.
+    try { for (const entry of readdirSync(tmpDir)) rmSync(join(tmpDir, entry), { recursive: true, force: true }); } catch { /* fresh dir */ }
+  }
+  const mcpConfigPath = stable ? join(tmpDir, `mcp-${randomUUID()}.json`) : join(tmpDir, 'mcp.json');
   mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
   writeFileSync(
     mcpConfigPath,
@@ -210,7 +279,11 @@ export async function invokeClaudeCliBackend({
     { mode: 0o600 },
   );
 
-  const prompt = serializeCanonicalPrompt(request);
+  // The inner CLI runs in a throwaway cwd and appends its own environment
+  // block after this prompt; restating the client's real directory as the
+  // final line keeps file writes anchored to the project (#240) and is
+  // byte-stable across turns of a launch (#239 prompt-tail stability).
+  const prompt = `${serializeCanonicalPrompt(request)}\n\n[OpenBridge] The client's real working directory is ${clientCwd || process.cwd()}. Transcript and tool paths are relative to it; ignore any other working directory stated after this prompt.`;
   const args = buildClaudeArgs({ mcpConfigPath, modelId, effort: request?.effort });
 
   try {
@@ -315,7 +388,13 @@ export async function invokeClaudeCliBackend({
     });
   } finally {
     await bridge.close().catch(() => {});
-    try { rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore */ }
+    try {
+      if (stable) {
+        rmSync(mcpConfigPath, { force: true });
+        releaseStableBackendDir(sessionId);
+      }
+      else rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch { /* ignore */ }
   }
 }
 

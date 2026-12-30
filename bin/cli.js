@@ -8,7 +8,8 @@
 // claude's own -p/--print flag never collides with openbridge's).
 
 import { randomBytes } from 'node:crypto';
-import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,7 +55,7 @@ import {
 } from '../src/opencode.js';
 import { createModelContextResolver } from '../src/context-resolver.js';
 import { discoverUniversalBackends } from '../src/backends/index.js';
-import { resolveClientAdapter, runClientHarness } from '../src/clients/index.js';
+import { buildCodexModelCatalog, resolveClientAdapter, runClientHarness } from '../src/clients/index.js';
 import { generateTabToken, isOwnWindowLaunchEnabled, overrideConflictWarning, tabIdForToken } from '../src/context.js';
 import { matchesModel } from '../src/model-capabilities.js';
 import { buildModelCatalog, servedModelId, startProxy } from '../src/proxy.js';
@@ -217,6 +218,9 @@ ENVIRONMENT
   OPENBRIDGE_BODY_IDLE_TIMEOUT_MS=30000     request body idle timeout (HTTP 408)
   OPENBRIDGE_UPSTREAM_TIMEOUT_MS=900000     direct response headers or entire non-streaming response
   OPENBRIDGE_STREAM_IDLE_TIMEOUT_MS=900000  direct SSE idle timeout, refreshed by upstream bytes
+  OPENBRIDGE_MAX_ATTEMPTS=4                 route attempts per request incl. retryable failover (429/529/5xx)
+  OPENBRIDGE_RETRY_BASE_MS=250              failover backoff base in ms (doubles per attempt)
+  OPENBRIDGE_RETRY_MAX_MS=5000              failover backoff / Retry-After cap in ms
   OPENBRIDGE_OFFLINE=1                        skip live OpenCode service catalog (offline status; no live-service fetch/spawn)
   OPENBRIDGE_OLLAMA_URL                       local Ollama base URL for universal backend discovery
   OPENBRIDGE_LMSTUDIO_URL                     local LM Studio base URL for universal backend discovery
@@ -1139,23 +1143,49 @@ async function doUniversalCommand(command, args, flags) {
     args = permissions.args;
     if (permissions.note) warn(permissions.note);
   }
-  const childArgs = adapter.buildArgs({
-    contextTokens,
-    port: proxy.port,
-    majorVersion: adapter.detectVersion?.(execPath) ?? null,
-    args,
-    model: `${defaultProvider}/${defaultModel}`,
-    explicitModel: Boolean(flags.model),
-  });
-  if (requestLog) warn(`request log: ${requestLog.path}`);
-  clientOwnsTerminal = true;
-  if (!flags.verbose) proxy.setQuiet?.(true);
-  const code = await runClientHarness({
-    execPath,
-    args: childArgs,
-    env: childEnv,
-    proxyClose: proxy.close,
-  });
+  // Codex needs a model catalog for claude-cli models or they are unknown
+  // to /model and lose apply_patch (#242). The file must live for the whole
+  // child lifetime and is removed when the child exits.
+  let modelCatalogPath = null;
+  let catalogCleanup = null;
+  const userSuppliedCatalog = (args || []).some((a) => typeof a === 'string' && a.includes('model_catalog_json='));
+  if (command === 'codex' && !userSuppliedCatalog) {
+    const catalog = buildCodexModelCatalog(discovered.models, { model: `${defaultProvider}/${defaultModel}`, contextTokens });
+    if (catalog.models.length) {
+      const catalogDir = mkdtempSync(join(tmpdir(), 'openbridge-codex-catalog-'));
+      modelCatalogPath = join(catalogDir, 'catalog.json');
+      writeFileSync(modelCatalogPath, JSON.stringify(catalog), { mode: 0o600 });
+      catalogCleanup = () => { try { rmSync(catalogDir, { recursive: true, force: true }); } catch { /* already gone */ } };
+      process.once('exit', catalogCleanup);
+    }
+  }
+  let code;
+  try {
+    const childArgs = adapter.buildArgs({
+      contextTokens,
+      port: proxy.port,
+      majorVersion: adapter.detectVersion?.(execPath) ?? null,
+      args,
+      model: `${defaultProvider}/${defaultModel}`,
+      explicitModel: Boolean(flags.model),
+      models: discovered.models,
+      modelCatalogPath,
+    });
+    if (requestLog) warn(`request log: ${requestLog.path}`);
+    clientOwnsTerminal = true;
+    if (!flags.verbose) proxy.setQuiet?.(true);
+    code = await runClientHarness({
+      execPath,
+      args: childArgs,
+      env: childEnv,
+      proxyClose: proxy.close,
+    });
+  } finally {
+    if (catalogCleanup) {
+      process.removeListener('exit', catalogCleanup);
+      catalogCleanup();
+    }
+  }
   process.exitCode = typeof code === 'number' ? code : 1;
 }
 

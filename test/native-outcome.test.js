@@ -11,10 +11,10 @@ const delta = 'event: message_delta\ndata: {"type":"message_delta","delta":{"sto
 const stop = 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
 const error = 'event: error\ndata: {"type":"error","error":{"message":"ação"}}\n\n';
 
-async function relay(t, text, { broken = false, missing = false, background = false } = {}) {
+async function relay(t, text, { broken = false, missing = false, background = false, expectErrorFrame = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'ob-native-'));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
-  const stateEnv = { XDG_CACHE_HOME: dir };
+  const stateEnv = { XDG_CACHE_HOME: dir, OPENBRIDGE_MAX_ATTEMPTS: '1' };
   const pins = [];
   let requests = 0;
   const modelId = background ? 'claude-haiku-4-5' : 'claude-sonnet-4-5';
@@ -53,6 +53,12 @@ async function relay(t, text, { broken = false, missing = false, background = fa
     });
     assert.equal(response.status, missing ? 502 : 200);
     if (missing) assert.equal((await response.json()).type, 'error');
+    else if (expectErrorFrame) {
+      const body = Buffer.from(await response.arrayBuffer()).toString('utf8');
+      assert.ok(body.startsWith(text), 'original bytes are preserved verbatim');
+      assert.ok(body.includes('event: error\n'), 'a truncated native stream gets an explicit error frame');
+      assert.ok(body.trimEnd().endsWith('{"type":"message_stop"}'), 'the appended error is terminated by message_stop');
+    }
     else assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.from(text));
   } finally {
     await proxy.close();
@@ -82,7 +88,7 @@ for (const [name, tail, broken = false] of [
   ['OpenAI sentinel only', 'data: [DONE]\n\n'],
 ]) {
   test('native SSE: ' + name + ' counts one failure, keeps usage and skips pinning', async (t) => {
-    const result = await relay(t, start + delta + tail, { broken });
+    const result = await relay(t, start + delta + tail, { broken, expectErrorFrame: name === 'no terminal frame' || name === 'OpenAI sentinel only' });
     assert.deepEqual(result, { pins: [], attempts: 1, ok: 0, errors: 1, input: 9, output: 4 });
   });
 }

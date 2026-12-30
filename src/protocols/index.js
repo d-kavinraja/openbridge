@@ -284,6 +284,8 @@ export async function dispatchUniversalRequest({
   keepAliveMs = 10000,
   effortOverride = null,
   onRetry = () => {},
+  sessionId = null,
+  clientCwd = null,
 } = {}) {
   const inProto = normalizeProtocol(clientProtocol);
   const inAdapter = PROTOCOLS[inProto];
@@ -345,6 +347,8 @@ export async function dispatchUniversalRequest({
         signal,
         log,
         onRetry,
+        sessionId,
+        clientCwd,
         onText: wantStream ? (text) => {
           if (!text || signal?.aborted) return;
           openStream();

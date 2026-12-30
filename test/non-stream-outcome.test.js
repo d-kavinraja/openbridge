@@ -9,7 +9,7 @@ import { readStats } from '../src/opencode.js';
 async function run(t, data, type = 'application/json', expectedStatus = 200) {
   const dir = await mkdtemp(join(tmpdir(), 'ob-nonstream-'));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
-  const stateEnv = { XDG_CACHE_HOME: dir };
+  const stateEnv = { XDG_CACHE_HOME: dir, OPENBRIDGE_MAX_ATTEMPTS: '1' };
   const pins = [];
   let requests = 0;
   const proxy = await startProxy({

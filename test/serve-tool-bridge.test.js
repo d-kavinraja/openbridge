@@ -8,6 +8,8 @@ import {
   DEFAULT_PENDING_TIMEOUT_MS,
   MAX_RPC_BODY_BYTES,
   createServeToolBridge,
+  mergeServeToolCalls,
+  serveToolCallKey,
 } from '../src/serve-tool-bridge.js';
 
 const PACKAGE_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -104,6 +106,45 @@ test('serve tool tags reject invalid arguments and accept JSON objects', () => {
   }
   const tag = '<openbridge_tool_call>{"name":"Bash","input":"{\\"command\\":\\"ok\\"}"}</openbridge_tool_call>';
   assert.deepEqual(parseServeToolCalls(tag, ['Bash']).toolCalls[0].input, { command: 'ok' });
+});
+
+test('serve tool bridge resolves the openbridge_-prefixed name variant', async (t) => {
+  const bridge = createServeToolBridge();
+  await bridge.ensureStarted();
+  t.after(() => bridge.close());
+  const calls = [];
+  let resolveCall;
+  const delivered = new Promise((resolve) => { resolveCall = resolve; });
+  const detach = bridge.registerSession('s', { tools: [{ name: 'Bash' }], onToolCall: (call) => { calls.push(call); resolveCall(); } });
+  const pending = post(bridge, JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'openbridge_bash', arguments: { command: 'ok' }, _meta: { 'ai.opencode/sessionID': 's' } } }));
+  await delivered;
+  assert.equal(calls[0].name, 'Bash');
+  detach();
+  await pending;
+});
+
+test('mergeServeToolCalls dedupes identical bridge+tag calls by content, preserving parallel duplicates', () => {
+  const bridgeCalls = [
+    { id: 'toolu_bridge1', name: 'Read', input: { path: 'a.txt', offset: 1 } },
+    { id: 'toolu_bridge2', name: 'Read', input: { path: 'a.txt', offset: 1 } },
+  ];
+  const tagCalls = [
+    // Same logical call as bridge1, input keys in a different order.
+    { id: 'toolu_tag1', name: 'Read', input: { offset: 1, path: 'a.txt' } },
+    { id: 'toolu_tag2', name: 'Read', input: { path: 'a.txt', offset: 1 } },
+    // Same logical call as bridge2.
+    // (No third copy: multiset semantics keep a third intended emission.)
+    // Genuinely distinct call.
+    { id: 'toolu_tag4', name: 'Read', input: { path: 'b.txt', offset: 1 } },
+  ];
+  const merged = mergeServeToolCalls(bridgeCalls, tagCalls);
+  assert.deepEqual(merged.map((c) => c.id), ['toolu_bridge1', 'toolu_bridge2', 'toolu_tag4']);
+  assert.equal(serveToolCallKey(bridgeCalls[0]), serveToolCallKey(tagCalls[0]));
+  assert.notEqual(serveToolCallKey(bridgeCalls[0]), serveToolCallKey(tagCalls[3]));
+  assert.notEqual(
+    serveToolCallKey({ name: 'Read', input: { offset: 1 } }),
+    serveToolCallKey({ name: 'Read', input: { offset: '1' } }),
+  );
 });
 
 test('serve tool bridge: initialize reports the package version as the server version', async (t) => {

@@ -21,7 +21,7 @@ import {
 import { homedir as osHomedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { resolveExecutablePath, spawnSafe, spawnSyncSafe } from './spawn.js';
-import { OPENCODE_BUILTIN_TOOL_PERMISSIONS, SERVE_BRIDGE_AGENT, SERVE_BRIDGE_SERVER_NAME, mergeServeBridgeConfigContent, parseServeToolArguments } from './serve-tool-bridge.js';
+import { OPENCODE_BUILTIN_TOOL_PERMISSIONS, SERVE_BRIDGE_AGENT, SERVE_BRIDGE_SERVER_NAME, mergeServeBridgeConfigContent, mergeServeToolCalls, parseServeToolArguments } from './serve-tool-bridge.js';
 import { VERSION as PACKAGE_VERSION } from './version.js';
 import { extractContextTokens, hasOverrideConflict } from './context.js';
 import { modelCapabilities } from './model-capabilities.js';
@@ -4012,7 +4012,10 @@ function createServeToolTagAllowedResolver(tools = []) {
       .filter(Boolean),
   );
   const allowedByLower = new Map();
-  for (const name of allowed) allowedByLower.set(name.toLowerCase(), name);
+  for (const name of allowed) {
+    const lower = name.toLowerCase();
+    if (!allowedByLower.has(lower)) allowedByLower.set(lower, name);
+  }
   return {
     size: allowed.size,
     resolve(name) {
@@ -5586,8 +5589,9 @@ export async function serveChat({
         }
         const served = parseServeToolCalls(narration || '', allowedTools);
         // Calls can also arrive while the final narration request is in flight.
-        const seenIds = new Set(bridgeCalls.map((c) => c.id));
-        const mergedCalls = [...bridgeCalls, ...served.toolCalls.filter((c) => !seenIds.has(c.id))];
+        // Bridge and tag channels assign independent random IDs, so dedupe by
+        // content (multiset), not by ID alone (#151).
+        const mergedCalls = mergeServeToolCalls(bridgeCalls, served.toolCalls);
         return finalAnswer({ text: served.text, modelId, sessionId, toolCalls: mergedCalls });
       }
 
@@ -5710,7 +5714,7 @@ export async function serveChat({
             text: lastText || '',
             modelId: modelIdFrom(ordered, modelId),
             sessionId,
-            toolCalls: [translatedCall],
+            toolCalls: mergeServeToolCalls(bridgeCalls, [translatedCall]),
             finishReason: 'tool_calls',
           });
         }
@@ -5784,8 +5788,9 @@ export async function serveChat({
         const finishReason = latestAssistantFinishReason(ordered);
         const finishField = finishReason ? { finishReason } : {};
         const served = parseServeToolCalls(textOut || '', allowedTools);
-        if (served.toolCalls.length) {
-          return finalAnswer({ text: served.text, modelId: modelIdFrom(ordered, modelId), sessionId, toolCalls: served.toolCalls, ...finishField });
+        const mergedCalls = mergeServeToolCalls(bridgeCalls, served.toolCalls);
+        if (mergedCalls.length) {
+          return finalAnswer({ text: served.text, modelId: modelIdFrom(ordered, modelId), sessionId, toolCalls: mergedCalls, ...finishField });
         }
         if (textOut === null || textOut === '') {
           throw new OpenBridgeError('opencode serve finished the run without any assistant text', {
@@ -5815,8 +5820,9 @@ export async function serveChat({
           const finishReason = serveFinishReason(newest);
           const finishField = finishReason ? { finishReason } : {};
           const served = parseServeToolCalls(finalText, allowedTools);
-          if (served.toolCalls.length) {
-            return finalAnswer({ text: served.text, modelId: modelIdFrom(ordered, modelId), sessionId, toolCalls: served.toolCalls, ...finishField });
+          const mergedCalls = mergeServeToolCalls(bridgeCalls, served.toolCalls);
+          if (mergedCalls.length) {
+            return finalAnswer({ text: served.text, modelId: modelIdFrom(ordered, modelId), sessionId, toolCalls: mergedCalls, ...finishField });
           }
           const visibleText = finalText.includes(SERVE_TOOL_CALL_OPEN) ? served.text : finalText;
           return finalAnswer({ text: visibleText, modelId: modelIdFrom(ordered, modelId), sessionId, ...finishField });
