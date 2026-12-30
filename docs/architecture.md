@@ -671,7 +671,8 @@ client ──► ingress route ──► canonical request ──► backend ─
   A top-level error in a Gemini or OpenAI Chat SSE frame ends the translated
   turn as a failure. Responses clients receive one `response.failed` and the
   partial turn is not stored for continuation, even if a finish reason or
-  `[DONE]` follows.
+  `[DONE]` follows. OpenAI Chat streams that end without either a finish
+  reason or `[DONE]` also fail rather than saving a partial reply.
   For Gemini function responses without IDs, the adapter matches unused calls
   from the latest model turn by function name, in call order. Within a response turn, each
   explicit ID takes precedence so parallel calls stay distinct across protocols.
