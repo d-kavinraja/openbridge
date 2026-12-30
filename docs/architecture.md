@@ -506,7 +506,8 @@ when JSON-RPC IDs repeat. Disconnecting releases a slot without ending the turn.
 
 When the MCP bridge receives a tool call, `serveChat` waits for 120 ms of quiet
 after the most recent call, even if a normal message poll wakes up sooner.
-Calls received during the final narration read join the same batch. This is
+Calls received during the final narration read join the same batch. The final
+read also streams any new narration before the pending tool calls. This is
 a bounded collection window. Calls after session detachment cannot join it.
 
 `serveChat` polls an `opencode serve` session until the latest assistant message
