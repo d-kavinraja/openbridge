@@ -663,6 +663,8 @@ client ──► ingress route ──► canonical request ──► backend ─
   The internal usage counts separate uncached input, cache reads and cache
   writes. Messages exposes those separately; OpenAI and Gemini prompt totals
   include all three, even when a CLI reports usage only at the end of a stream.
+  Gemini usage updates replace only the counts present in each frame, so a
+  final output count does not erase earlier prompt and cache totals.
   In non-streaming Responses output, adjacent text blocks share a message.
   A reasoning summary or tool call ends that message so items stay in order.
   In streaming Responses output, Chat `length` and Gemini `MAX_TOKENS` produce

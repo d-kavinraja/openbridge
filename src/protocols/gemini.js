@@ -389,7 +389,8 @@ export function createGeminiStreamEmitter(writeChunk, { model = 'unknown' } = {}
 /** Parse a Gemini `streamGenerateContent?alt=sse` stream into canonical events. */
 export async function parseGeminiStreamToCanonical(readable, onEvent, { signal = null } = {}) {
   let started = false;
-  let usage = normalizeCanonicalUsage(null);
+  let metadata = {};
+  let usage = normalizeCanonicalUsage(metadata);
   let stopReason = 'end_turn';
   let fcCounter = 0;
   let failed = false;
@@ -419,7 +420,8 @@ export async function parseGeminiStreamToCanonical(readable, onEvent, { signal =
         onEvent({ type: 'start', model: parsed.modelVersion || '', usage });
       }
       if (parsed.usageMetadata) {
-        usage = { ...usage, ...normalizeCanonicalUsage(parsed.usageMetadata) };
+        metadata = { ...metadata, ...parsed.usageMetadata };
+        usage = normalizeCanonicalUsage(metadata);
         onEvent({ type: 'usage', usage });
       }
       const candidate = Array.isArray(parsed.candidates) ? parsed.candidates[0] : null;
