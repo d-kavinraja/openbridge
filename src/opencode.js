@@ -5579,6 +5579,7 @@ export async function serveChat({
               : [];
           if (itemsNow.length) {
             const orderedNow = orderServeMessages(itemsNow);
+            emitProgress(orderedNow);
             narration = latestAssistantText(orderedNow) ?? narration;
             const reportedModel = modelIdFrom(orderedNow, modelId);
             if (reportedModel) modelId = reportedModel;
