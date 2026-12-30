@@ -422,3 +422,26 @@ test('Responses state store stitches previous_response_id and enforces LRU limit
   assert.ok(store.get('resp_2'));
   assert.ok(store.get('resp_3'));
 });
+
+test('Gemini streams keep thought signatures on the corresponding parts', async () => {
+  const parts = [
+    { text: 'summary', thought: true, thoughtSignature: 'sig1' },
+    { functionCall: { name: 'lookup', args: { id: 1 } }, thoughtSignature: 'sig2' },
+    { functionCall: { name: 'other', args: {} } },
+  ];
+  const frame = { candidates: [{ content: { parts } }] };
+  const output = [];
+  const { emit } = createGeminiStreamEmitter(chunk => {
+    output.push(...JSON.parse(chunk.split('data: ')[1]).candidates[0].content.parts);
+  });
+  await parseGeminiStreamToCanonical(new Response('data: ' + JSON.stringify(frame) + '\n\n').body, emit);
+  assert.deepEqual(output, parts);
+});
+
+test('Gemini keeps the signature when done flushes a pending call', () => {
+  const chunks = [];
+  const { emit } = createGeminiStreamEmitter(chunk => chunks.push(JSON.parse(chunk.split('data: ')[1])));
+  emit({ type: 'tool_use_start', index: 0, name: 'lookup', thoughtSignature: 'sig' });
+  emit({ type: 'done' });
+  assert.equal(chunks[0].candidates[0].content.parts[0].thoughtSignature, 'sig');
+});
