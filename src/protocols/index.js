@@ -263,6 +263,21 @@ function emitCanonicalResponseAsStream(emitter, canonicalResp, { textSent = fals
   emitter.emit({ type: 'done', stopReason: canonicalResp.stopReason, usage: canonicalResp.usage });
 }
 
+const RETRYABLE_NETWORK_CODES_LOCAL = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN',
+  'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT', 'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
+]);
+
+/** Local mirror of the proxy classifier for fetch transport failures (#9). Exported for parity tests. */
+export function isRetryableNetworkErrorLocal(err) {
+  if (!err) return false;
+  const codes = [err.code, err.cause?.code, err.causeCode].filter(Boolean);
+  if (codes.some((code) => RETRYABLE_NETWORK_CODES_LOCAL.has(String(code)))) return true;
+  if (err.name === 'AbortError') return true;
+  return /fetch failed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|socket hang up|network/i.test(`${err.message || ''} ${err.cause?.message || ''}`);
+}
+
 /**
  * End-to-end Hub-and-Spoke dispatcher:
  *   clientProtocol request -> CanonicalRequest -> targetProtocol upstream
@@ -280,6 +295,8 @@ export async function dispatchUniversalRequest({
   stateStore = null,
   res,
   signal = null,
+  attemptTimeout = null,
+  deferError = false,
   log = () => {},
   keepAliveMs = 10000,
   effortOverride = null,
@@ -289,6 +306,27 @@ export async function dispatchUniversalRequest({
 } = {}) {
   const inProto = normalizeProtocol(clientProtocol);
   const inAdapter = PROTOCOLS[inProto];
+  // `signal` tracks downstream disconnect; the upstream attempt runs under
+  // `attemptTimeout.signal` (overall request deadline) when supplied. When
+  // `deferError` is set the caller owns error serialization so it can fail
+  // over to another candidate route (#9).
+  const requestSignal = attemptTimeout?.signal || signal;
+  const failure = (status, message, type = 'api_error', extra = {}) => {
+    const redacted = redactErrorText(message);
+    if (!deferError) {
+      sendProtocolError(res, inProto, status, redacted, type, {
+        retryable: extra.retryable !== false,
+        code: extra.code || null,
+      });
+    }
+    return {
+      ok: false,
+      status,
+      type,
+      message: redacted,
+      ...extra,
+    };
+  };
   if (!inAdapter) {
     sendProtocolError(res, inProto, 400, `Unsupported client protocol: ${clientProtocol}`, 'invalid_request_error');
     return { ok: false, status: 400 };
@@ -322,6 +360,7 @@ export async function dispatchUniversalRequest({
     let emitter = null;
     let textSent = false;
     let keepAlive = null;
+    let streamProgress = null;
     const openStream = () => {
       if (emitter || res.writableEnded || signal?.aborted) return;
       res.writeHead(200, SSE_HDR);
@@ -329,10 +368,17 @@ export async function dispatchUniversalRequest({
       emitter = inAdapter.createStreamEmitter((chunk) => {
         if (!res.writableEnded) res.write(chunk);
       }, { model: displayModel, responseId, toolNames });
+      // Streaming invoke lanes switch to idle-timeout semantics like fetch
+      // SSE (#9 review): active streams are not cut by the attempt deadline.
+      if (attemptTimeout && typeof attemptTimeout.startStream === 'function' && !streamProgress) {
+        streamProgress = attemptTimeout.startStream();
+      }
     };
     // A CLI can think for minutes. Fast failures still get a real HTTP status;
     // after that, open the stream so clients don't give up on a silent socket.
-    if (wantStream) {
+    // With deferError the caller owns the final error so it can fail over:
+    // keepalives must not commit 200 headers before the outcome is known (#9).
+    if (wantStream && !deferError) {
       keepAlive = setInterval(() => {
         openStream();
         // Google's SDK treats SSE comments as malformed chunks.
@@ -344,7 +390,7 @@ export async function dispatchUniversalRequest({
       const result = await provider.invoke({
         request: canonicalReq,
         modelId: route.modelId,
-        signal,
+        signal: requestSignal,
         log,
         onRetry,
         sessionId,
@@ -355,6 +401,7 @@ export async function dispatchUniversalRequest({
           if (!textSent) emitter?.emit({ type: 'start', id: responseId, model: displayModel });
           textSent = true;
           emitter?.emit({ type: 'text_delta', text });
+          streamProgress?.(Buffer.from(text));
         } : null,
       });
       const canonicalResp = result?.content
@@ -363,6 +410,13 @@ export async function dispatchUniversalRequest({
       canonicalResp.id = responseId;
 
       if (signal?.aborted) return { ok: false, aborted: true };
+      if (requestSignal?.aborted) {
+        if (emitter) {
+          emitter.emit({ type: 'error', errorType: 'api_error', message: 'Upstream request timed out' });
+          if (!res.writableEnded) res.end();
+        }
+        return failure(504, 'Upstream request timed out', 'api_error', { retryable: true, timeout: true, transport: true });
+      }
       if (inProto === 'openai-responses' && stateStore && body.store !== false) {
         stateStore.set(responseId, [
           ...canonicalReq.messages,
@@ -382,16 +436,26 @@ export async function dispatchUniversalRequest({
       return { ok: true, status: 200, usage: canonicalResp.usage };
     } catch (err) {
       if (signal?.aborted) return { ok: false, aborted: true };
-      const status = err?.statusCode || 502;
-      const message = redactErrorText(err?.message || 'Backend invocation failed');
-      const type = status === 429 ? 'rate_limit_error' : status === 401 ? 'authentication_error' : status === 400 ? 'invalid_request_error' : 'api_error';
+      const timedOut = Boolean(requestSignal?.aborted);
+      const status = timedOut ? 504 : err?.statusCode || 502;
+      const message = redactErrorText(timedOut ? 'Upstream request timed out' : err?.message || 'Backend invocation failed');
+      const type = timedOut ? 'api_error' : status === 429 ? 'rate_limit_error' : status === 401 ? 'authentication_error' : status === 400 ? 'invalid_request_error' : 'api_error';
       if (emitter) {
         emitter.emit({ type: 'error', errorType: inProto === 'openai-responses' && err?.code === 'context_length_exceeded' ? err.code : type, message });
         if (!res.writableEnded) res.end();
-      } else {
+      } else if (!deferError) {
         sendProtocolError(res, inProto, status, message, type, { retryable: err?.retryable !== false, code: status === 400 ? err?.code || null : null });
       }
-      return { ok: false, status, error: err };
+      return {
+        ok: false,
+        status,
+        type,
+        message,
+        error: err,
+        retryable: timedOut ? true : err?.retryable !== false,
+        timeout: timedOut,
+        code: status === 400 ? err?.code || null : null,
+      };
     } finally {
       clearInterval(keepAlive);
     }
@@ -412,7 +476,7 @@ export async function dispatchUniversalRequest({
       method: 'POST',
       headers: upstream.headers,
       body: JSON.stringify(upstream.body),
-      signal,
+      signal: requestSignal,
     });
   };
   const readError = async (response) => {
@@ -443,19 +507,44 @@ export async function dispatchUniversalRequest({
     }
   } catch (err) {
     if (signal?.aborted) return { ok: false, aborted: true };
-    sendProtocolError(res, inProto, 502, `Upstream request failed: ${err?.message || err}`, 'api_error');
-    return { ok: false, status: 502, error: err };
+    const timedOut = Boolean(requestSignal?.aborted);
+    if (timedOut) {
+      return failure(504, 'Upstream request timed out', 'api_error', { error: err, retryable: true, timeout: true, transport: true });
+    }
+    const networkFailure = isRetryableNetworkErrorLocal(err);
+    return failure(502, `Upstream request failed: ${err?.message || err}`, 'api_error', {
+      error: err,
+      retryable: networkFailure,
+      networkFailure,
+      transport: true,
+    });
   }
 
   if (!upstreamRes.ok) {
-    sendProtocolError(
-      res,
-      inProto,
-      upstreamRes.status,
-      parsedMsg || `Upstream returned HTTP ${upstreamRes.status}`,
-      upstreamRes.status === 401 ? 'authentication_error' : upstreamRes.status === 429 ? 'rate_limit_error' : 'api_error',
-    );
-    return { ok: false, status: upstreamRes.status };
+    let status = upstreamRes.status;
+    let type =
+      status === 401 || status === 403
+        ? 'authentication_error'
+        : status === 429
+          ? 'rate_limit_error'
+          : status === 529
+            ? 'overloaded_error'
+            : status === 400 || status === 409
+              ? 'invalid_request_error'
+              : 'api_error';
+    const message = parsedMsg || `Upstream returned HTTP ${status}`;
+    const retryAfter = upstreamRes.headers && typeof upstreamRes.headers.get === 'function'
+      ? upstreamRes.headers.get('retry-after')
+      : null;
+    const quotaRefusal = /freeusage|free usage limit|quotaexceeded|quota exceeded|only be used from within opencode/i.test(message);
+    // Hard quota refusals surface as terminal 429s, never credential failures (#9).
+    if (quotaRefusal) { status = 429; type = 'rate_limit_error'; }
+    return failure(status, message, type, {
+      retryAfter,
+      quotaRefusal,
+      authFailure: !quotaRefusal && (upstreamRes.status === 401 || upstreamRes.status === 403),
+      retryable: quotaRefusal ? false : status === 401 || status === 403 || status === 429 || status === 529 || (status >= 500 && status <= 599),
+    });
   }
 
   const responseId = inProto === 'openai-responses' ? createResponseId('resp') : null;
@@ -465,8 +554,7 @@ export async function dispatchUniversalRequest({
     try {
       json = await upstreamRes.json();
     } catch (err) {
-      sendProtocolError(res, inProto, 502, `Invalid JSON from upstream: ${err?.message || err}`, 'api_error');
-      return { ok: false, status: 502 };
+      return failure(502, `Invalid JSON from upstream: ${err?.message || err}`, 'api_error', { error: err });
     }
     const canonicalResp = outAdapter.toCanonicalResponse(json);
     if (responseId) canonicalResp.id = responseId;
@@ -493,10 +581,23 @@ export async function dispatchUniversalRequest({
   const acc = inProto === 'openai-responses' && stateStore && body.store !== false ? createTurnAccumulator() : null;
   let completed = false;
   let lastUsage = normalizeCanonicalUsage(null);
+  let streamBody = upstreamRes.body;
+  if (attemptTimeout && streamBody && typeof attemptTimeout.startStream === 'function') {
+    const progress = attemptTimeout.startStream();
+    streamBody = streamBody.pipeThrough(
+      new TransformStream({
+        transform(chunk, controller) {
+          progress(chunk);
+          controller.enqueue(chunk);
+        },
+      }),
+      { signal: requestSignal },
+    );
+  }
 
   try {
     await outAdapter.parseStreamToCanonical(
-      upstreamRes.body,
+      streamBody,
       (ev) => {
         if (ev.type === 'done') completed = true;
         if (ev.type === 'error') completed = false;
@@ -505,7 +606,7 @@ export async function dispatchUniversalRequest({
         acc?.push(ev);
         emitter.emit(ev.type === 'error' && ev.message ? { ...ev, message: redactErrorText(ev.message) } : ev);
       },
-      { signal },
+      { signal: requestSignal },
     );
   } catch (err) {
     if (!signal?.aborted) {

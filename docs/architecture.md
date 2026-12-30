@@ -223,6 +223,25 @@ For each request the proxy decides between:
    the proxy flushes a 408 before closing a stalled connection. These three
    settings accept integer milliseconds from 1 to 2147483647; invalid values
    fall back to the defaults listed in the README.
+   Direct (paid/key-backed) routes classify 429, 529, 5xx, timeouts, and
+   network failures as retryable before any bytes are committed: the proxy
+   backs off exponentially with jitter (honoring `Retry-After`, capped by
+   `OPENBRIDGE_RETRY_MAX_MS`) and fails over to the next candidate —
+   `OPENBRIDGE_FALLBACK_CHAIN` entries first, then the saved session route,
+   then the default route, then remaining connected providers. All attempts
+   share one `OPENBRIDGE_RETRY_DEADLINE_MS` budget and `OPENBRIDGE_MAX_ATTEMPTS`
+   cap; when every candidate fails, the final error aggregates each attempt.
+   The deadline bounds attempts, backoff, and time-to-headers; once SSE
+   headers arrive the stream continues under `OPENBRIDGE_STREAM_IDLE_TIMEOUT_MS`
+   (active streams have no total duration limit).
+   Hard free-tier quota refusals stay terminal (the client is told not to
+   retry) and are never failed over. The keyless `opencode serve` lane keeps
+   its lane semantics: it already restarts once for plain internal failures,
+   quota and timeout/stall outcomes stay terminal because a timed-out serve
+   run may still be executing, and only credential (401/403) or model-missing
+   (404) serve failures enter the shared failover loop. OpenCode contributes
+   a failover model only when its discovered catalog lists one — there is no
+   hard-coded last-resort model.
 
 ### MCP tool bridge for opencode serve
 

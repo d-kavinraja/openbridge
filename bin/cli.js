@@ -221,6 +221,8 @@ ENVIRONMENT
   OPENBRIDGE_MAX_ATTEMPTS=4                 route attempts per request incl. retryable failover (429/529/5xx)
   OPENBRIDGE_RETRY_BASE_MS=250              failover backoff base in ms (doubles per attempt)
   OPENBRIDGE_RETRY_MAX_MS=5000              failover backoff / Retry-After cap in ms
+  OPENBRIDGE_RETRY_DEADLINE_MS              overall deadline across route attempts + backoff (default: upstream timeout x max attempts; active SSE excepted)
+  OPENBRIDGE_FALLBACK_CHAIN                 ordered comma-separated provider/model failover candidates
   OPENBRIDGE_OFFLINE=1                        skip live OpenCode service catalog (offline status; no live-service fetch/spawn)
   OPENBRIDGE_OLLAMA_URL                       local Ollama base URL for universal backend discovery
   OPENBRIDGE_LMSTUDIO_URL                     local LM Studio base URL for universal backend discovery

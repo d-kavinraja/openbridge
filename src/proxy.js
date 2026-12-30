@@ -1865,7 +1865,9 @@ function upstreamTimeout({ upstreamTimeoutMs, streamIdleTimeoutMs }, downstreamS
   const combined = combineAbortSignals([ctrl.signal, downstreamSignal]);
   return {
     signal: combined.signal,
-    // Only a successful SSE response replaces the absolute request deadline.
+    // Only a successful SSE response replaces the absolute request deadline:
+    // active streams are governed by the idle timeout (refreshed by bytes),
+    // while the retry deadline bounds attempts/backoff and time-to-headers.
     startStream() {
       clearTimeout(timer);
       timer = setTimeout(expire, streamIdleTimeoutMs);
@@ -1991,15 +1993,22 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
       signal: timeout.signal,
     });
   } catch (err) {
+    const expired = timeout.signal.aborted && !downstreamSignal?.aborted;
     timeout.settled();
     if (downstreamSignal?.aborted) return { ok: false, downstreamAborted: true };
     log(`[openbridge] native passthrough failed: ${err.message}`);
+    const networkFailure = !expired && isRetryableNetworkError(err);
     return {
       ok: false,
-      status: 502,
+      status: expired ? 504 : 502,
       type: 'api_error',
-      message: `OpenBridge could not reach upstream (${redactUrl(baseUrl)}): ${err.message}`,
+      message: expired
+        ? `OpenBridge could not reach upstream (${redactUrl(baseUrl)}): upstream timed out`
+        : `OpenBridge could not reach upstream (${redactUrl(baseUrl)}): ${err.message}`,
       authFailure: false,
+      timeout: expired,
+      networkFailure,
+      transport: true,
     };
   }
 
@@ -2398,22 +2407,74 @@ function timerMs(value) {
   return ms && ms <= 2147483647 ? ms : null;
 }
 
+/**
+ * Parse an ordered fallback chain from a list or a comma/newline/semicolon
+ * separated string (`provider/model, provider/model`). Entries are resolved
+ * against connected providers later, once the catalog is available.
+ */
+export function parseFallbackChain(raw) {
+  const entries = Array.isArray(raw) ? raw : String(raw ?? '').split(/[\n,;]+/);
+  const seen = new Set();
+  const out = [];
+  for (const entry of entries) {
+    const text = String(entry ?? '').trim();
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    out.push(text);
+  }
+  return out;
+}
+
+/**
+ * Compute the delay before the next route attempt.
+ *
+ * An upstream `Retry-After` is honored verbatim (capped at `maxMs`). Otherwise
+ * backoff grows exponentially from `baseMs` with 50-100% multiplicative jitter
+ * to avoid synchronized retry storms across sessions.
+ */
+export function computeRetryDelayMs({
+  attempt = 0,
+  baseMs = 250,
+  maxMs = 5000,
+  retryAfterMs = null,
+  random = Math.random,
+} = {}) {
+  const cap = positiveInt(maxMs) ?? 5000;
+  if (Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+    return Math.min(cap, Math.max(1, Math.round(retryAfterMs)));
+  }
+  const base = positiveInt(baseMs) ?? 250;
+  const exponent = Math.min(30, Math.max(0, Math.floor(Number(attempt) || 0)));
+  const raw = Math.min(cap, base * 2 ** exponent);
+  const r = typeof random === 'function' ? Number(random()) : 0.5;
+  const jitter = 0.5 + 0.5 * (Number.isFinite(r) ? Math.min(1, Math.max(0, r)) : 0.5);
+  return Math.max(0, Math.min(cap, Math.round(raw * jitter)));
+}
+
 /** Resolve request limits: explicit opts win over the environment. */
 function resolveRequestLimits(opts = {}) {
   const env = opts.stateEnv || process.env;
+  const upstreamTimeoutMs = timerMs(opts.upstreamTimeoutMs) ?? timerMs(env.OPENBRIDGE_UPSTREAM_TIMEOUT_MS) ?? 900000;
+  const maxAttempts = positiveInt(opts.maxAttempts) ?? positiveInt(env?.OPENBRIDGE_MAX_ATTEMPTS) ?? 4;
+  // Default overall deadline: per-attempt timeout x attempt cap, so a timed-out
+  // first attempt still leaves budget to fail over (#9 review). An explicit
+  // OPENBRIDGE_RETRY_DEADLINE_MS overrides this total budget.
+  const defaultDeadlineMs = upstreamTimeoutMs * maxAttempts;
   return {
     bodyIdleTimeoutMs: timerMs(opts.bodyIdleTimeoutMs) ?? timerMs(env.OPENBRIDGE_BODY_IDLE_TIMEOUT_MS) ?? DEFAULT_BODY_IDLE_TIMEOUT_MS,
-    upstreamTimeoutMs: timerMs(opts.upstreamTimeoutMs) ?? timerMs(env.OPENBRIDGE_UPSTREAM_TIMEOUT_MS) ?? 900000,
+    upstreamTimeoutMs,
     streamIdleTimeoutMs: timerMs(opts.streamIdleTimeoutMs) ?? timerMs(env.OPENBRIDGE_STREAM_IDLE_TIMEOUT_MS) ?? 900000,
+    retryDeadlineMs: timerMs(opts.retryDeadlineMs) ?? timerMs(env.OPENBRIDGE_RETRY_DEADLINE_MS) ?? (defaultDeadlineMs <= 2147483647 ? defaultDeadlineMs : upstreamTimeoutMs),
     maxBodyBytes:
       positiveInt(opts.maxBodyBytes) ??
       positiveInt(env?.OPENBRIDGE_MAX_BODY_BYTES) ??
       DEFAULT_MAX_BODY_BYTES,
     maxImageBytes: positiveInt(opts.maxImageBytes) ?? DEFAULT_MAX_IMAGE_BYTES,
     maxImagesPerRequest: positiveInt(opts.maxImagesPerRequest) ?? DEFAULT_MAX_IMAGES_PER_REQUEST,
-    maxAttempts: positiveInt(opts.maxAttempts) ?? positiveInt(env?.OPENBRIDGE_MAX_ATTEMPTS) ?? 4,
+    maxAttempts,
     retryBaseMs: timerMs(opts.retryBaseMs) ?? timerMs(env.OPENBRIDGE_RETRY_BASE_MS) ?? 250,
     retryMaxMs: timerMs(opts.retryMaxMs) ?? timerMs(env.OPENBRIDGE_RETRY_MAX_MS) ?? 5000,
+    fallbackChain: parseFallbackChain(opts.fallbackChain ?? env.OPENBRIDGE_FALLBACK_CHAIN),
   };
 }
 
@@ -2845,8 +2906,7 @@ async function handleRequest(req, res, opts, log) {
       sendProtocolError(res, universalProto, 400, 'OpenBridge: model variants require the /v1/messages serve route', 'invalid_request_error');
       return;
     }
-    const provider = opts.providers.get(route.provider);
-    if (!provider) {
+    if (!opts.providers.get(route.provider)) {
       sendProtocolError(res, universalProto, 404, `OpenBridge: unknown provider ${route.provider}`, 'not_found_error');
       return;
     }
@@ -2856,29 +2916,149 @@ async function handleRequest(req, res, opts, log) {
     res.once('close', () => {
       if (!res.writableEnded) controller.abort();
     });
-    const attemptTrace = req.openbridgeTrace?.attempt(route);
     try {
-      const outcome = await dispatchUniversalRequest({
-        clientProtocol: universalProto,
-        body,
-        modelHint,
-        servedModel: `${route.provider}/${route.modelId}`,
-        streamHint: geminiMatch ? geminiMatch[2] === 'streamGenerateContent' : Boolean(body.stream),
-        route,
-        provider,
-        fetchImpl,
-        stateStore: opts.responsesStateStore,
-        effortOverride: opts.effort,
-        res,
-        signal: controller.signal,
-        log,
-        onRetry: attemptTrace?.retry,
-        sessionId: resolveRequestSessionId(body, opts, req) || (typeof body?.prompt_cache_key === 'string' ? body.prompt_cache_key : null),
-        clientCwd: opts.clientCwd || process.cwd(),
-      });
-      attemptTrace?.done(outcome);
+      // Failover applies to universal ingress too (#9): circular attempts run
+      // under one overall deadline, errors are deferred to this loop, and the
+      // next candidate comes from the configured fallback chain / default.
+      const sessionId = resolveRequestSessionId(body, opts, req) || (typeof body?.prompt_cache_key === 'string' ? body.prompt_cache_key : null);
+      const deadlineAt = Date.now() + (opts.retryDeadlineMs || opts.upstreamTimeoutMs || 900000);
+      const tried = new Set();
+      const failures = [];
+      let currentRoute = route;
+      let lastOutcome = null;
+      let succeeded = false;
+      for (let attempt = 0; attempt < (opts.maxAttempts || 4); attempt += 1) {
+        if (controller.signal.aborted) break;
+        if (attempt > 0 && Date.now() >= deadlineAt) break;
+        const provider = opts.providers.get(currentRoute.provider);
+        if (!provider) break;
+        const key = `${currentRoute.provider}/${currentRoute.modelId}`;
+        if (tried.has(key)) break;
+        tried.add(key);
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) break;
+        const attemptOpts = { ...opts, upstreamTimeoutMs: Math.max(1, Math.min(opts.upstreamTimeoutMs || 900000, remainingMs)) };
+        const attemptTimeout = upstreamTimeout(attemptOpts, controller.signal);
+        const attemptTrace = req.openbridgeTrace?.attempt(currentRoute);
+        let outcome;
+        try {
+          outcome = await dispatchUniversalRequest({
+            clientProtocol: universalProto,
+            body,
+            modelHint,
+            servedModel: `${currentRoute.provider}/${currentRoute.modelId}`,
+            streamHint: geminiMatch ? geminiMatch[2] === 'streamGenerateContent' : Boolean(body.stream),
+            route: currentRoute,
+            provider,
+            fetchImpl,
+            stateStore: opts.responsesStateStore,
+            effortOverride: opts.effort,
+            res,
+            signal: controller.signal,
+            attemptTimeout,
+            deferError: true,
+            log,
+            onRetry: attemptTrace?.retry,
+            sessionId,
+            clientCwd: opts.clientCwd || process.cwd(),
+          });
+        } catch (err) {
+          outcome = { ok: false, status: err.statusCode || 502, type: 'api_error', message: `OpenBridge translation failed: ${err.message}`, retryable: true };
+          log(`[openbridge] universal ${universalProto} failed: ${err.stack || err.message}`);
+        } finally {
+          attemptTimeout.settled();
+        }
+        attemptTrace?.done(outcome);
+        if (outcome?.aborted || controller.signal.aborted) { lastOutcome = null; break; }
+        if (outcome?.ok) { succeeded = true; break; }
+        const uQuota = outcome?.quotaRefusal === true || isHardFreeQuotaFailure({ type: outcome?.type, message: outcome?.message });
+        const uRetryAfterMs = parseRetryAfterMs(outcome?.retryAfter);
+        lastOutcome = {
+          ok: false,
+          status: uQuota ? 429 : outcome?.status || 502,
+          type: uQuota ? 'rate_limit_error' : outcome?.type || statusToErrorType(outcome?.status || 502),
+          message: outcome?.message || 'OpenBridge: upstream request failed',
+          authFailure: outcome?.authFailure === true || (outcome?.authFailure === undefined && (outcome?.status === 401 || outcome?.status === 403) && !uQuota),
+          quotaRefusal: uQuota,
+          retryable: uQuota ? false : outcome?.retryable,
+          transport: outcome?.transport === true,
+          retryAfterMs: uRetryAfterMs,
+          headers: uQuota && uRetryAfterMs > 0 ? { 'retry-after': String(Math.max(1, Math.ceil(uRetryAfterMs / 1000))) } : undefined,
+          networkFailure: outcome?.networkFailure === true,
+          timeout: outcome?.timeout === true,
+        };
+        failures.push({ route: { provider: currentRoute.provider, modelId: currentRoute.modelId }, outcome: lastOutcome });
+        if (res.headersSent) break;
+        const rejected = lastOutcome.authFailure === true;
+        const modelMissing = !rejected && (
+          lastOutcome.status === 404 ||
+          /model[_\s-]?not[_\s-]?found|unknown model|does not exist/i.test(`${lastOutcome.type || ''} ${lastOutcome.message || ''}`)
+        );
+        const retryable = isRetryableFailure(lastOutcome);
+        if (!rejected && !modelMissing && !retryable) break;
+        if (rejected) {
+          markInvalidRoute(opts.invalidProviders, currentRoute.provider, currentRoute.modelId, {
+            providerObj: provider,
+            modelScoped: isModelSpecificAuthError(lastOutcome),
+            ttlMs: resolveAuthInvalidationTtlMs(opts.authInvalidationTtlMs),
+          });
+          opts.warnAuthOnce?.(currentRoute.provider);
+        }
+        const next = await selectFailoverRoute({
+          requestedRoute: currentRoute,
+          defaultRoute: opts.defaultRoute,
+          haikuRoute: opts.haikuRoute,
+          providers: opts.providers,
+          invalidProviders: opts.invalidProviders,
+          catalog: opts.catalog,
+          sessionId,
+          opts,
+          log,
+          tried,
+        });
+        if (!next) break;
+        if (retryable) {
+          const remaining = deadlineAt - Date.now();
+          if (remaining <= 0) break;
+          const legacyCap = Number.isFinite(Number(opts.gatewayRetryDelayMs)) && opts.gatewayRetryDelayMs != null
+            ? Math.max(0, Number(opts.gatewayRetryDelayMs))
+            : null;
+          const delayMs = Math.min(
+            computeRetryDelayMs({
+              attempt,
+              baseMs: opts.retryBaseMs ?? 250,
+              maxMs: opts.retryMaxMs ?? 5000,
+              retryAfterMs: lastOutcome.retryAfterMs ?? null,
+              random: typeof opts.retryRandom === 'function' ? opts.retryRandom : Math.random,
+            }),
+            legacyCap ?? (opts.retryMaxMs ?? 5000),
+            remaining,
+          );
+          if (delayMs > 0 && !controller.signal.aborted) {
+            await new Promise((resolve) => {
+              const onAbort2 = () => { clearTimeout(timer); resolve(); };
+              const timer = setTimeout(() => { controller.signal.removeEventListener('abort', onAbort2); resolve(); }, delayMs);
+              controller.signal.addEventListener('abort', onAbort2, { once: true });
+            });
+          }
+          if (controller.signal.aborted) { lastOutcome = null; break; }
+          if (Date.now() >= deadlineAt) break;
+        }
+        req.openbridgeTrace?.failover(currentRoute, next, modelMissing ? 'model_missing' : rejected ? 'credentials_rejected' : 'retryable_failure');
+        currentRoute = next;
+      }
+      if (!succeeded && lastOutcome && !res.headersSent && !controller.signal.aborted) {
+        const finalOutcome = withAggregateFailure(lastOutcome, failures);
+        sendProtocolError(
+          res,
+          universalProto,
+          finalOutcome.status || 502,
+          finalOutcome.message || 'OpenBridge: upstream request failed',
+          finalOutcome.type || statusToErrorType(finalOutcome.status || 502),
+          { retryable: finalOutcome.retryable !== false, code: finalOutcome.status === 400 ? finalOutcome.code || null : null, extraHeaders: finalOutcome.headers || null },
+        );
+      }
     } catch (err) {
-      attemptTrace?.done({ ok: false, status: err.statusCode });
       log(`[openbridge] universal ${universalProto} failed: ${err.stack || err.message}`);
       sendProtocolError(res, universalProto, err.statusCode || 502, `OpenBridge translation failed: ${err.message}`, 'api_error');
     } finally {
@@ -3155,13 +3335,64 @@ function isCredentialRejected(status) {
  * nothing safe to fail over. Hard quota refusals stay terminal (the client
  * was told not to retry), and credential failures keep their own branch.
  */
+const RETRYABLE_NETWORK_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ETIMEDOUT',
+  'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
+
+/**
+ * Classify a fetch/transport error as a transient network or timeout failure
+ * (#9). Covers Node/undici error codes on the error itself and nested causes,
+ * plus the AbortError produced when the per-attempt deadline expires.
+ */
+export function isRetryableNetworkError(err, { timedOut = false } = {}) {
+  if (timedOut) return true;
+  if (!err) return false;
+  const codes = [err.code, err.cause?.code, err.causeCode].filter(Boolean);
+  if (codes.some((code) => RETRYABLE_NETWORK_CODES.has(String(code)))) return true;
+  if (err.name === 'AbortError') return true;
+  const text = `${err.message || ''} ${err.cause?.message || ''}`;
+  return /fetch failed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|socket hang up|network/i.test(text);
+}
+
 export function isRetryableFailure(outcome) {
   if (!outcome || outcome.ok || outcome.downstreamAborted) return false;
   if (outcome.committed || outcome.headersSent) return false;
   if (outcome.quotaRefusal === true || outcome.retryable === false) return false;
   if (outcome.authFailure) return false;
+  if (outcome.networkFailure === true || outcome.timeout === true) return true;
+  // Synthetic transport failures (no upstream HTTP response) are retryable
+  // only when classified as network/timeout above; a genuine upstream 502
+  // response carries no `transport` flag and falls through to status checks.
+  if (outcome.transport === true) return false;
   const status = outcome.status;
   return status === 429 || status === 529 || (status >= 500 && status <= 599);
+}
+
+function describeFailedAttempt(route, outcome) {
+  const label = servedModelId(route.provider, route.modelId);
+  const status = outcome?.status ? `HTTP ${outcome.status}` : 'error';
+  const detail = String(outcome?.message || outcome?.type || 'request failed').replace(/\s+/g, ' ').trim().slice(0, 160);
+  return detail ? `${label} (${status}: ${detail})` : `${label} (${status})`;
+}
+
+/** Append an aggregate summary once more than one route attempt has failed (#9). */
+function withAggregateFailure(outcome, failures) {
+  if (!outcome || !Array.isArray(failures) || failures.length < 2) return outcome;
+  const summary = failures.map(({ route, outcome: failed }) => describeFailedAttempt(route, failed)).join('; ');
+  const base = outcome.message || 'OpenBridge: upstream request failed';
+  return { ...outcome, message: `${base} OpenBridge: all ${failures.length} route attempts failed: ${summary}` };
 }
 
 export function routeIsFreeOpencode(providerId, modelId, provider) {
@@ -3401,15 +3632,22 @@ async function attemptRoute({
       result = await send(retry);
     }
   } catch (err) {
+    const expired = timeout.signal.aborted && !downstreamSignal?.aborted;
     timeout.settled();
     if (downstreamSignal?.aborted) return downstreamAborted();
     log(`[openbridge] upstream fetch failed (${route.provider}): ${err.message}`);
+    const networkFailure = !expired && isRetryableNetworkError(err);
     return {
       ok: false,
-      status: 502,
+      status: expired ? 504 : 502,
       type: 'api_error',
-      message: `OpenBridge could not reach ${route.provider} (${redactUrl(baseUrl)}): ${err.message}`,
+      message: expired
+        ? `OpenBridge could not reach ${route.provider} (${redactUrl(baseUrl)}): upstream timed out`
+        : `OpenBridge could not reach ${route.provider} (${redactUrl(baseUrl)}): ${err.message}`,
       authFailure: false,
+      timeout: expired,
+      networkFailure,
+      transport: true,
     };
   }
 
@@ -3641,26 +3879,61 @@ export function resolveSafeBackgroundRoute({ defaultRoute, haikuRoute, requested
   return defaultRoute;
 }
 
-/** Pick a provider/model failover target for a background/alias 401/403. */
+/** Resolve one explicit `provider/model` (or served alias) fallback-chain entry. */
+function resolveConfiguredRouteRef(raw, { providers, aliasMap, customAliases } = {}) {
+  let ref = normalizeModelId(String(raw || '').trim());
+  const bracket = ref.indexOf('[');
+  if (bracket > 0) ref = ref.slice(0, bracket);
+  if (ref.startsWith('claude-ob-')) ref = ref.slice('claude-ob-'.length);
+  ref = ref.trim();
+  if (!ref) return null;
+  const aliasHit = (aliasMap && (aliasMap.get(ref) || aliasMap.get(`${MODEL_ID_PREFIX}/${ref}`))) || lookupCustomAlias(ref, customAliases);
+  if (aliasHit) {
+    return aliasHit.provider && providers?.has?.(aliasHit.provider) ? aliasHit : null;
+  }
+  const slash = ref.indexOf('/');
+  if (slash <= 0) return null;
+  const provider = ref.slice(0, slash);
+  const { modelId, variant } = splitModelVariant(ref.slice(slash + 1));
+  if (!modelId || !providers?.has?.(provider)) return null;
+  return variant ? { provider, modelId, variant } : { provider, modelId };
+}
+
+/**
+ * Pick the next failover target.
+ *
+ * Order: user-configured `OPENBRIDGE_FALLBACK_CHAIN` entries first, then the
+ * saved session route, then the default route, then remaining connected
+ * providers in deterministic (sorted) order. OpenCode only contributes a model
+ * when its catalog advertises one — there is no hard-coded last-resort model.
+ */
 async function selectFailoverRoute({ requestedRoute, defaultRoute, haikuRoute, providers, invalidProviders, catalog, sessionId, opts, log, tried = null }) {
+  const candidates = [];
+  for (const entry of opts?.fallbackChain || []) {
+    const resolved = resolveConfiguredRouteRef(entry, {
+      providers,
+      aliasMap: catalog?.aliasMap,
+      customAliases: opts?.customAliases,
+    });
+    if (resolved) candidates.push(resolved);
+    else log(`[openbridge] ignoring unknown fallback chain entry: ${entry}`);
+  }
   try {
     const sessionRef = sessionId ? await lookupSessionModelRef(sessionId, opts, { log }) : null;
     if (sessionRef) {
-      const parsed = parseModelRef(sessionRef, { providers, defaultRoute, haikuRoute, aliasMap: catalog?.aliasMap });
-      const sameAsCurrent = parsed && parsed.provider === requestedRoute.provider && parsed.modelId === requestedRoute.modelId;
-      const alreadyTried = parsed && tried?.has(`${parsed.provider}/${parsed.modelId}`);
-      if (parsed && !sameAsCurrent && !alreadyTried && providers.has(parsed.provider) && !isInvalidRoute(invalidProviders, parsed, null, { providers })) return parsed;
+      const parsed = parseModelRef(sessionRef, { providers, defaultRoute, haikuRoute, aliasMap: catalog?.aliasMap, customAliases: opts?.customAliases });
+      if (parsed && providers.has(parsed.provider)) candidates.push(parsed);
     }
   } catch {
     /* best effort */
   }
-  const candidates = [];
-  if (defaultRoute && !isInvalidRoute(invalidProviders, defaultRoute, null, { providers })) candidates.push(defaultRoute);
-  // Include other configured providers, including free models served by OpenCode.
-  for (const [pid] of providers) {
+  if (defaultRoute) candidates.push(defaultRoute);
+  // Remaining configured providers in deterministic provider-id order. Include
+  // free models served by OpenCode only when the catalog actually lists one.
+  for (const pid of [...providers.keys()].sort()) {
     if (pid === 'opencode') {
-      const modelId = pickFreeOpencodeModel(catalog, providers, null) || 'big-pickle';
-      if (!isInvalidRoute(invalidProviders, 'opencode', modelId, { providers })) candidates.push({ provider: 'opencode', modelId });
+      const modelId = pickFreeOpencodeModel(catalog, providers);
+      if (modelId) candidates.push({ provider: 'opencode', modelId });
     } else {
       const entry = (catalog?.data || []).find((m) => (catalog?.aliasMap?.get(m.id)?.provider) === pid && !isInvalidRoute(invalidProviders, catalog.aliasMap.get(m.id), null, { providers }));
       const hit = entry ? catalog.aliasMap.get(entry.id) : null;
@@ -3668,12 +3941,13 @@ async function selectFailoverRoute({ requestedRoute, defaultRoute, haikuRoute, p
     }
   }
   if (!candidates.some((c) => c.provider === 'opencode') && providers.has('opencode')) {
-    const modelId = pickFreeOpencodeModel(catalog, providers, null) || 'big-pickle';
-    if (!isInvalidRoute(invalidProviders, 'opencode', modelId, { providers })) candidates.push({ provider: 'opencode', modelId });
+    const modelId = pickFreeOpencodeModel(catalog, providers);
+    if (modelId) candidates.push({ provider: 'opencode', modelId });
   }
   const seen = new Set();
   const ordered = [];
   for (const c of candidates) {
+    if (!c || !c.provider || !c.modelId) continue;
     const key = `${c.provider}/${c.modelId}`;
     if (seen.has(key) || isInvalidRoute(invalidProviders, c, null, { providers })) continue;
     seen.add(key);
@@ -3691,8 +3965,7 @@ function pickFreeOpencodeModel(catalog, providers, fallbackModel = null) {
     if (!route || route.provider !== 'opencode') continue;
     if (routeIsFreeOpencode(route.provider, route.modelId, providers.get(route.provider))) return route.modelId;
   }
-  if (fallbackModel) return fallbackModel;
-  return 'big-pickle';
+  return fallbackModel || null;
 }
 
 const SERVE_STREAM_KEEPALIVE_MS = 15000;
@@ -4928,8 +5201,12 @@ async function handleMessages(req, res, opts, log) {
       }
     }
   };
+  const failures = [];
+  const retryDeadlineMs = opts.retryDeadlineMs || opts.upstreamTimeoutMs || 900000;
+  const attemptDeadlineAt = Date.now() + retryDeadlineMs;
   for (let attempt = 0; attempt < (opts.maxAttempts || 4); attempt += 1) {
     if (downstreamSignal.aborted) return;
+    if (attempt > 0 && Date.now() >= attemptDeadlineAt) break;
     const provider = providers.get(current.provider);
     if (!provider) break;
     const key = `${current.provider}/${current.modelId}`;
@@ -4939,6 +5216,12 @@ async function handleMessages(req, res, opts, log) {
     log(`[openbridge] route: ${current.provider} -> ${current.modelId}`);
 
     const attemptStart = Date.now();
+    const remainingMs = attemptDeadlineAt - attemptStart;
+    if (remainingMs <= 0) break;
+    const attemptOpts = {
+      ...opts,
+      upstreamTimeoutMs: Math.max(1, Math.min(opts.upstreamTimeoutMs || 900000, remainingMs)),
+    };
     const attemptTrace = req.openbridgeTrace?.attempt(current);
     let outcome;
     if (
@@ -4946,24 +5229,38 @@ async function handleMessages(req, res, opts, log) {
       provider.compat === 'openai-responses' ||
       provider.compat === 'gemini'
     ) {
-      const uRes = await dispatchUniversalRequest({
-        clientProtocol: 'anthropic',
-        body,
-        modelHint: requestedModel,
-        servedModel: servedModelId(current.provider, current.modelId),
-        streamHint: Boolean(body.stream),
-        route: current,
-        provider,
-        fetchImpl: opts.fetchImpl,
-        stateStore: opts.responsesStateStore,
-        effortOverride: opts.effort,
-        res,
-        signal: downstreamSignal,
-        log,
-        onRetry: attemptTrace?.retry,
-        sessionId,
-        clientCwd: opts.clientCwd || process.cwd(),
-      });
+      const attemptTimeout = upstreamTimeout(attemptOpts, downstreamSignal);
+      let uRes;
+      try {
+        uRes = await dispatchUniversalRequest({
+          clientProtocol: 'anthropic',
+          body,
+          modelHint: requestedModel,
+          servedModel: servedModelId(current.provider, current.modelId),
+          streamHint: Boolean(body.stream),
+          route: current,
+          provider,
+          fetchImpl: opts.fetchImpl,
+          stateStore: opts.responsesStateStore,
+          effortOverride: opts.effort,
+          res,
+          signal: downstreamSignal,
+          attemptTimeout,
+          deferError: true,
+          log,
+          onRetry: attemptTrace?.retry,
+          sessionId,
+          clientCwd: opts.clientCwd || process.cwd(),
+        });
+      } finally {
+        attemptTimeout.settled();
+      }
+      const uQuota = uRes.quotaRefusal === true || isHardFreeQuotaFailure({ type: uRes.type, message: uRes.message });
+      const uAuth = uRes.authFailure === true || (uRes.authFailure === undefined && (uRes.status === 401 || uRes.status === 403) && !uQuota);
+      const uRetryAfterMs = parseRetryAfterMs(uRes.retryAfter);
+      // Hard quota refusals surface as terminal 429s on every lane (#9 review):
+      // never credential failures, never SDK-retryable, Retry-After forwarded.
+      const uHeaders = uQuota && uRetryAfterMs > 0 ? { 'retry-after': String(Math.max(1, Math.ceil(uRetryAfterMs / 1000))) } : undefined;
       outcome = uRes.aborted
         ? { downstreamAborted: true }
         : uRes.ok
@@ -4976,7 +5273,22 @@ async function handleMessages(req, res, opts, log) {
                 cache_creation_input_tokens: uRes.usage?.cacheWriteTokens || 0,
               },
             }
-          : { ok: false, status: uRes.status || 502, authFailure: uRes.status === 401 || uRes.status === 403, committed: res.headersSent };
+          : {
+              ok: false,
+              status: uQuota ? 429 : uRes.status || 502,
+              type: uQuota ? 'rate_limit_error' : uRes.type || statusToErrorType(uRes.status || 502),
+              message: uRes.message,
+              authFailure: uAuth,
+              quotaRefusal: uQuota,
+              retryable: uQuota ? false : uRes.retryable,
+              transport: uRes.transport === true,
+              networkFailure: uRes.networkFailure === true,
+              timeout: uRes.timeout === true,
+              retryAfterMs: uRetryAfterMs,
+              headers: uHeaders,
+              committed: res.headersSent,
+              headersSent: res.headersSent,
+            };
     } else {
       outcome = await attemptRoute({
         res,
@@ -4984,7 +5296,7 @@ async function handleMessages(req, res, opts, log) {
         req,
         route: current,
         provider,
-        opts,
+        opts: attemptOpts,
         log,
         requestedModel,
         requestedRoute: parsedRequested,
@@ -5036,6 +5348,7 @@ async function handleMessages(req, res, opts, log) {
     }
 
     lastOutcome = outcome || { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: no upstream response' };
+    failures.push({ route: { provider: current.provider, modelId: current.modelId }, outcome: lastOutcome });
     const rejected = lastOutcome.authFailure === true;
     const modelMissing = !rejected && (
       lastOutcome.status === 404 ||
@@ -5067,19 +5380,39 @@ async function handleMessages(req, res, opts, log) {
     });
     if (!next) break;
     if (retryable) {
-      // Bounded backoff before the next candidate; honor Retry-After capped
-      // by the configured maximum. Same-route retry stays with the inner
-      // lane retries — this loop only fails over between routes (#9).
-      const base = opts.retryBaseMs ?? 250;
-      const max = opts.retryMaxMs ?? 5000;
-      const delayMs = Math.min(lastOutcome.retryAfterMs ?? base * 2 ** attempt, max);
+      // Bounded backoff before the next candidate: exponential with jitter,
+      // honoring Retry-After, capped by retryMaxMs and by the time remaining
+      // in the overall retry deadline (#9). Same-route retry stays with the
+      // inner lane retries — this loop only fails over between routes.
+      const remainingMs = attemptDeadlineAt - Date.now();
+      if (remainingMs <= 0) break;
+      const legacyCap = Number.isFinite(Number(opts.gatewayRetryDelayMs)) && opts.gatewayRetryDelayMs != null
+        ? Math.max(0, Number(opts.gatewayRetryDelayMs))
+        : null;
+      const maxMs = legacyCap ?? (opts.retryMaxMs ?? 5000);
+      const delayMs = Math.min(
+        computeRetryDelayMs({
+          attempt,
+          baseMs: opts.retryBaseMs ?? 250,
+          maxMs: opts.retryMaxMs ?? 5000,
+          retryAfterMs: lastOutcome.retryAfterMs ?? null,
+          random: typeof opts.retryRandom === 'function' ? opts.retryRandom : Math.random,
+        }),
+        maxMs,
+        remainingMs,
+      );
       if (delayMs > 0 && !downstreamSignal.aborted) {
         await new Promise((resolve) => {
-          const timer = setTimeout(resolve, delayMs);
-          downstreamSignal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+          const onAbort = () => { clearTimeout(timer); resolve(); };
+          const timer = setTimeout(() => {
+            downstreamSignal.removeEventListener('abort', onAbort);
+            resolve();
+          }, delayMs);
+          downstreamSignal.addEventListener('abort', onAbort, { once: true });
         });
       }
       if (downstreamSignal.aborted) return;
+      if (Date.now() >= attemptDeadlineAt) break;
     }
     failoverReason = `${current.provider}:${lastOutcome.status || (modelMissing ? 404 : 401)}`;
     req.openbridgeTrace?.failover(current, next, modelMissing ? 'model_missing' : rejected ? 'credentials_rejected' : 'retryable_failure');
@@ -5107,12 +5440,17 @@ async function handleMessages(req, res, opts, log) {
     );
     return;
   }
+  const finalOutcome = withAggregateFailure(lastOutcome, failures);
+  const finalHeaders = { ...(finalOutcome?.headers || {}) };
+  if (finalOutcome?.retryable === false && !Object.keys(finalHeaders).some((k) => k.toLowerCase() === 'x-should-retry')) {
+    finalHeaders['x-should-retry'] = 'false';
+  }
   sendAnthropicError(
     res,
     finalStatus,
-    lastOutcome?.type || statusToErrorType(finalStatus),
-    lastOutcome?.message || 'OpenBridge: upstream request failed',
-    lastOutcome?.headers || null,
+    finalOutcome?.type || statusToErrorType(finalStatus),
+    finalOutcome?.message || 'OpenBridge: upstream request failed',
+    Object.keys(finalHeaders).length ? finalHeaders : null,
   );
 }
 
