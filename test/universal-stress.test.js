@@ -165,20 +165,31 @@ test('AGY accepts native model labels while the client environment remains sessi
   assert.equal(findExecutable(name, { env: { Path: dirname(process.execPath) }, platform: 'win32' }), process.execPath);
 });
 
-test('Gemini error frames fail streamed Responses without saving a partial turn', async () => {
+test('Upstream error frames fail streamed Responses without saving a partial turn', async () => {
   const { dispatchUniversalRequest } = await import('../src/protocols/index.js');
   const frame = value => 'data: ' + JSON.stringify(value) + '\r\n\r\n';
   const partial = frame({ candidates: [{ content: { parts: [{ text: 'ação' }] } }] });
   const failure = frame({ error: { code: 503, status: 'UNAVAILABLE', message: 'try later' } });
   const stop = frame({ candidates: [{ finishReason: 'STOP' }] });
-  for (const wire of [failure, partial + failure, partial + failure + stop, failure + failure]) {
+  const chat = frame({ choices: [{ delta: { content: 'partial' } }] });
+  const done = 'data: [DONE]\r\n\r\n';
+  for (const [compat, wire] of [
+    ['gemini', failure],
+    ['gemini', partial + failure],
+    ['gemini', partial + failure + stop],
+    ['gemini', failure + failure],
+    ['openai-chat', failure],
+    ['openai-chat', chat + failure],
+    ['openai-chat', chat + failure + done],
+    ['openai-chat', frame({ error: 'try later' }) + failure],
+  ]) {
     const chunks = [];
     const writes = [];
     const result = await dispatchUniversalRequest({
       clientProtocol: 'openai-responses',
       body: { input: 'test', stream: true },
       route: { provider: 'local', modelId: 'demo' },
-      provider: { compat: 'gemini', baseUrl: 'https://example.invalid', token: 'local' },
+      provider: { compat, baseUrl: 'https://example.invalid', token: 'local' },
       stateStore: { set: (...args) => writes.push(args) },
       res: { writeHead() {}, write: chunk => chunks.push(chunk), end() {} },
       fetchImpl: async () => new Response(wire),
