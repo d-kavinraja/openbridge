@@ -387,6 +387,25 @@ test('Gemini retains prompt usage across partial streaming updates', async () =>
   }).usage);
 });
 
+test('OpenAI Chat retains prompt usage across partial streaming updates', async () => {
+  const frames = [
+    { choices: [{ delta: { content: 'hi' } }], usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 80 } } },
+    { choices: [{ delta: {}, finish_reason: 'stop' }], usage: { completion_tokens: 5 } },
+    { choices: [], usage: { completion_tokens: 0 } },
+  ];
+  const data = frames.map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('') + 'data: [DONE]\n\n';
+  const events = [];
+  await parseOpenaiChatStreamToCanonical(new Response(data).body, event => events.push(event));
+
+  const prompt = { inputTokens: 20, cacheReadTokens: 80, cacheWriteTokens: 0, reasoningTokens: 0 };
+  assert.deepEqual(events.filter(event => event.type === 'usage').map(event => event.usage), [
+    { ...prompt, outputTokens: 0 },
+    { ...prompt, outputTokens: 5 },
+    { ...prompt, outputTokens: 0 },
+  ]);
+  assert.deepEqual(events.at(-1).usage, { ...prompt, outputTokens: 0 });
+});
+
 test('Gemini streams preserve cached and reasoning token counts like JSON responses', () => {
   const usage = { inputTokens: 20, cacheReadTokens: 80, outputTokens: 12, reasoningTokens: 5 };
   const chunks = [];
