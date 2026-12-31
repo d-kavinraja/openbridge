@@ -403,7 +403,8 @@ export function createOpenaiChatStreamEmitter(writeChunk, { model = 'unknown', r
 export async function parseOpenaiChatStreamToCanonical(readable, onEvent, { signal = null } = {}) {
   const tools = new Map();
   let started = false;
-  let usage = normalizeCanonicalUsage(null);
+  let rawUsage = {};
+  let usage = normalizeCanonicalUsage(rawUsage);
   let stopReason = null;
   let sawDone = false;
 
@@ -441,7 +442,8 @@ export async function parseOpenaiChatStreamToCanonical(readable, onEvent, { sign
         onEvent({ type: 'start', id: parsed.id, model: parsed.model, usage });
       }
       if (parsed.usage) {
-        usage = { ...usage, ...normalizeCanonicalUsage(parsed.usage) };
+        rawUsage = { ...rawUsage, ...parsed.usage };
+        usage = normalizeCanonicalUsage(rawUsage);
         onEvent({ type: 'usage', usage });
       }
       const choice = Array.isArray(parsed.choices) ? parsed.choices[0] : null;
