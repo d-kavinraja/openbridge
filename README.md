@@ -861,6 +861,7 @@ Thanks to everyone who has contributed to **OpenBridge**!
   <a href="https://github.com/ankitroycodes" title="ankitroycodes (1 contribution)"><img src="assets/contributors/ankitroycodes.svg" width="64" height="64" alt="ankitroycodes"></a>
   <a href="https://github.com/Anshieee" title="Anshieee (1 contribution)"><img src="assets/contributors/Anshieee.svg" width="64" height="64" alt="Anshieee"></a>
   <a href="https://github.com/cyber-suraj" title="cyber-suraj (1 contribution)"><img src="assets/contributors/cyber-suraj.svg" width="64" height="64" alt="cyber-suraj"></a>
+  <a href="https://github.com/deepa-wagent" title="deepa-wagent (1 contribution)"><img src="assets/contributors/deepa-wagent.svg" width="64" height="64" alt="deepa-wagent"></a>
   <a href="https://github.com/Divyanshgupta2580" title="Divyanshgupta2580 (1 contribution)"><img src="assets/contributors/Divyanshgupta2580.svg" width="64" height="64" alt="Divyanshgupta2580"></a>
   <a href="https://github.com/kavinraja" title="kavinraja (1 contribution)"><img src="assets/contributors/kavinraja.svg" width="64" height="64" alt="kavinraja"></a>
   <a href="https://github.com/kr1shhna" title="kr1shhna (1 contribution)"><img src="assets/contributors/kr1shhna.svg" width="64" height="64" alt="kr1shhna"></a>
