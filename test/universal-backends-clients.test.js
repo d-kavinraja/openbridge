@@ -61,6 +61,20 @@ test('envBackendAdapter discovers API keys and local Ollama/LM Studio without Op
   assert.ok(res.models.length >= 5);
 });
 
+test('envBackendAdapter adds AI API only for its own key, after the other providers', () => {
+  const res = envBackendAdapter.discover({ env: { OPENAI_API_KEY: 'sk-oai', AIAPI_NETWORK_API_KEY: 'aiapi-tok' } });
+  assert.deepEqual([...res.providers.keys()], ['openai', 'aiapi-network']);
+  const provider = res.providers.get('aiapi-network');
+  assert.equal(provider.baseUrl, 'https://api.aiapi.network/v1');
+  assert.equal(provider.token, 'aiapi-tok');
+  assert.equal(provider.compat, 'openai');
+  assert.equal(provider.nativeAnthropic, false);
+  assert.equal(res.models.find((m) => m.provider === 'aiapi-network').id, 'aiapi-network/glm-5.3-flash');
+
+  const without = envBackendAdapter.discover({ env: { OPENAI_API_KEY: 'sk-oai' } });
+  assert.equal(without.providers.has('aiapi-network'), false);
+});
+
 test('codexBackendAdapter and geminiBackendAdapter read local auth files', async () => {
   await withTempDir((dir) => {
     const codexDir = join(dir, '.codex');
