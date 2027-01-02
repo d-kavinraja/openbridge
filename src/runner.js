@@ -937,6 +937,7 @@ const UPSTREAM_CREDENTIAL_ENV = new Set([
   'TOGETHER_API_KEY',
   'DEEPSEEK_API_KEY',
   'AIAPI_NETWORK_API_KEY',
+  'MARTLLM_API_KEY',
 ]);
 
 const CODE_LOADING_NODE_FLAGS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '--snapshot-blob']);
