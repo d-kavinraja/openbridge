@@ -15,7 +15,7 @@ export const MAX_ERROR_TEXT = 1000;
 // those two need a long unbroken run after the prefix.
 const KEY_PREFIXES = [
   'sk-', 'csk-', 'rk-', 'glpat-', 'nvapi-', '(?:xai|pplx)-(?=[A-Za-z0-9]{20})',
-  'gh[pousr]_', 'github_pat_', 'gsk_', 'hf_', 'r8_',
+  'gh[pousr]_', 'github_pat_', 'gsk_', 'hf_', 'r8_', 'aiapi_',
   'xox[abeoprs]-', 'AIza', 'AKIA', 'ASIA', 'ya29\\.',
 ].join('|');
 const KEY_RE = new RegExp(`(?<![A-Za-z0-9])(${KEY_PREFIXES})[A-Za-z0-9_*-]{8,}`, 'g');

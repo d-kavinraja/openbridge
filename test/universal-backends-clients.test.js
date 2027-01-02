@@ -69,7 +69,7 @@ test('envBackendAdapter adds AI API only for its own key, after the other provid
   assert.equal(provider.token, 'aiapi-tok');
   assert.equal(provider.compat, 'openai');
   assert.equal(provider.nativeAnthropic, false);
-  assert.equal(res.models.find((m) => m.provider === 'aiapi-network').id, 'aiapi-network/glm-5.3-flash');
+  assert.deepEqual(res.models.filter((m) => m.provider === 'aiapi-network').map((m) => m.id), ['aiapi-network/glm-5.3-flash', 'aiapi-network/gpt-6.1-terra']);
 
   const without = envBackendAdapter.discover({ env: { OPENAI_API_KEY: 'sk-oai' } });
   assert.equal(without.providers.has('aiapi-network'), false);
