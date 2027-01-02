@@ -53,6 +53,8 @@ test('redactSecrets masks URLs and key-like tokens inside text', () => {
   assert.equal(redactSecrets(`{"x-api-key":"${BEARER}"}`), '{"x-api-key":"***"}');
   assert.equal(redactSecrets('ghp_0123456789abcdefghij0123456789abcdef x'), 'ghp_*** x');
   assert.equal(redactSecrets('upstream echoed bare key aiapi_0123456789abcdefXYZ end'), 'upstream echoed bare key aiapi_*** end');
+  assert.equal(redactSecrets('upstream echoed bare key mart_0123456789abcdefXYZ end'), 'upstream echoed bare key mart_*** end');
+  assert.equal(redactSecrets('older key ull_0123456789abcdefXYZ end; full_name_field stays'), 'older key ull_*** end; full_name_field stays');
   assert.equal(redactSecrets('jwt eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl end'), 'jwt *** end');
   assert.equal(redactSecrets('server password Zm9vYmFy'), 'server password ***');
 });

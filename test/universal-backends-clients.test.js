@@ -75,6 +75,20 @@ test('envBackendAdapter adds AI API only for its own key, after the other provid
   assert.equal(without.providers.has('aiapi-network'), false);
 });
 
+test('envBackendAdapter adds MartLLM only for its own key, after the other providers', () => {
+  const res = envBackendAdapter.discover({ env: { OPENAI_API_KEY: 'sk-oai', MARTLLM_API_KEY: 'mart-tok' } });
+  assert.deepEqual([...res.providers.keys()], ['openai', 'martllm']);
+  const provider = res.providers.get('martllm');
+  assert.equal(provider.baseUrl, 'https://api.martllm.com/v1');
+  assert.equal(provider.token, 'mart-tok');
+  assert.equal(provider.compat, 'openai');
+  assert.equal(provider.nativeAnthropic, false);
+  assert.deepEqual(res.models.filter((m) => m.provider === 'martllm').map((m) => m.id), ['martllm/z-ai/glm-5.3', 'martllm/deepseek/deepseek-v4-flash']);
+
+  const without = envBackendAdapter.discover({ env: { OPENAI_API_KEY: 'sk-oai' } });
+  assert.equal(without.providers.has('martllm'), false);
+});
+
 test('codexBackendAdapter and geminiBackendAdapter read local auth files', async () => {
   await withTempDir((dir) => {
     const codexDir = join(dir, '.codex');
