@@ -936,6 +936,7 @@ const UPSTREAM_CREDENTIAL_ENV = new Set([
   'PERPLEXITY_API_KEY',
   'TOGETHER_API_KEY',
   'DEEPSEEK_API_KEY',
+  'AIAPI_NETWORK_API_KEY',
 ]);
 
 const CODE_LOADING_NODE_FLAGS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '--snapshot-blob']);

@@ -154,6 +154,7 @@ export const PROVIDER_DIRECTORY = {
   perplexity: { baseUrl: 'https://api.perplexity.ai', compat: 'openai' },
   together: { baseUrl: 'https://api.together.xyz/v1', compat: 'openai' },
   anthropic: { baseUrl: 'https://api.anthropic.com/v1', compat: 'anthropic' },
+  'aiapi-network': { baseUrl: 'https://api.aiapi.network/v1', compat: 'openai' },
 };
 
 /**

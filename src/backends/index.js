@@ -3,7 +3,7 @@
 // Discovers usable providers beyond OpenCode so OpenBridge works even when
 // OpenCode is not installed:
 //   - env        : standard API keys (OpenAI, Anthropic, Gemini, OpenRouter,
-//                  NVIDIA, Groq, Mistral, xAI, Together) + local Ollama/LM Studio
+//                  NVIDIA, Groq, Mistral, xAI, Together, AI API) + local Ollama/LM Studio
 //   - codex      : ~/.codex/auth.json & config.toml (OpenAI Responses protocol)
 //   - gemini     : ~/.gemini/settings.json & API key (Gemini native protocol)
 //   - claude-cli : optional MCP-intercepted `claude -p` subprocess backend
@@ -118,6 +118,15 @@ const ENV_PROVIDER_SPECS = Object.freeze([
     compat: 'openai',
     authScheme: 'bearer',
     defaultModels: ['meta-llama/Llama-3.3-70B-Instruct-Turbo'],
+  },
+  {
+    id: 'aiapi-network',
+    label: 'AI API (aiapi.network)',
+    envVars: ['AIAPI_NETWORK_API_KEY'],
+    baseUrl: 'https://api.aiapi.network/v1',
+    compat: 'openai',
+    authScheme: 'bearer',
+    defaultModels: ['glm-5.3-flash', 'gpt-6.1-terra'],
   },
 ]);
 
